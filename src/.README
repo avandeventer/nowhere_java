@@ -68,7 +68,7 @@ src/main/java/client/nowhere/
 | `Player` | A participant: `displayName`, `authorId`, `joinedAt`, `traits`, `playerCoordinates` |
 | `Repercussion` / `RepercussionType` | Stat changes that result from story outcomes |
 | `CollaborativeTextPhase` | In-memory view of one phase: its `TextSubmission[]` plus the votes for the current vote. Not stored as one object: `CollaborativeTextDAO` keeps each submission, ballot (`PlayerBallot`) and player's views in its own document under `gameSessions/{gameCode}/rounds/{round}/...phases/{phaseId}/`, by round (and encounter, for per-encounter votes) via `PhasePaths`. See `src/docs/.OUTCOMES.md`, "Where phase data lives" |
-| `CollaborativePhaseTypeInstructions` | Per-phase writing config: `phaseModeInstructions`, `contributionPhaseInstructions`, `characterLimit` |
+| `CollaborativePhaseTypeInstructions` | Per-phase writing config: `phaseModeInstructions`, `contributionPhaseInstructions`, `wordLimit` (RAPID_FIRE 6, SHARE_TEXT 30, WRITE_EPILOGUES 50) |
 
 ### Master adventure maps
 

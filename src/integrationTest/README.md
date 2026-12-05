@@ -222,7 +222,7 @@ Every other `CollaborativeMode.INFORMATION` (pure display) state — `PREAMBLE`,
 `ENDING_PREAMBLE` — puts *itself* in the **collaboratingState** slot and leaves voting/winning
 `null`. `ENDING` is the only one that puts itself in the **votingState** slot instead. Since
 `ENDING.getPhaseId()` falls through to `default -> this` (it's not grouped with any other state),
-`CollaborativeTextHelper.determinePhaseType` sees `gameState == baseInfo.votingState()` and reports
+`CollaborativeTextPhaseInfoHelper.determinePhaseType` sees `gameState == baseInfo.votingState()` and reports
 `phaseType: VOTING` for `GET /collaborativeText/phaseInfo` during `ENDING`. Any client that trusts
 that (this harness does, matching real client behavior of reacting to server-reported phase type)
 then calls `GET /collaborativeText/voting`, which 500s: `VotingHelper.getVotingSubmissionsForPlayer`'s
@@ -388,7 +388,7 @@ large games. It turns on four opt-in `FullGameScenario` knobs:
 - `mixSequelEligibility()`: with `sequelLocationScopeMode`, it also builds the full class
   scenarios. Round 2 then gets both kinds of round-1 story: ones re-offered as sequels and ones
   that aren't. `assertRoundOneEffects` checks each one.
-- `realisticSubmissionText()`: pads every submission to the player-client's 150-character limit.
+- `realisticSubmissionText()`: pads every submission to the player-client's 30-word limit.
 - `logSessionSize()`: `SessionSizeLog` samples the size of the GET /game JSON (total and per
   top-level field) and the time spent in each phase. It prints a table at the end, including
   when the run fails. The JSON size is a proxy for the Firestore document size, not the exact

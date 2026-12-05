@@ -3,9 +3,9 @@ package client.nowhere.model;
 public record CollaborativePhaseTypeInstructions(
     String phaseModeInstructions,
     String contributionPhaseInstructions,
-    int characterLimit
+    int wordLimit
 ) {
     public static CollaborativePhaseTypeInstructions empty() {
-        return new CollaborativePhaseTypeInstructions("", "", 150);
+        return new CollaborativePhaseTypeInstructions("", "", 30);
     }
 }

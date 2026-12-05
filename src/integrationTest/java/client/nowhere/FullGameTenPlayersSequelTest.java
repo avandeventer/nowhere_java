@@ -18,7 +18,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Deliberately heavier than the 3/4/5-player tests:
  * - every player has a class (Scribe/Bard/Herald/Fabulist, cycled), and every class holder
  *   beyond the first of each class attaches their repercussion to another round-1 story;
- * - submission text is padded to the player-client's 150-character limit;
+ * - submission text is padded to the player-client's 30-word limit;
  * - in every SHARE_TEXT phase each player also adds to other players' submissions
  *   EXTRA_ADDITIONS_PER_PLAYER times, the way real players keep contributing after their own
  *   submission, instead of the harness's usual one-root-per-player minimum;

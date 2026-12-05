@@ -58,8 +58,8 @@ public class FullGameScenario {
 
     private static final int MAX_ITERATIONS = 400;
 
-    // nowhere-player-client caps submission input at 150 characters - see realisticSubmissionText.
-    private static final int MAX_SUBMISSION_LENGTH = 150;
+    // nowhere-player-client caps SHARE_TEXT submission input at 30 words - see realisticSubmissionText.
+    private static final int MAX_SUBMISSION_WORDS = 30;
     // Candidates to ask GET /collaborativeText/available for per extra addition - a bit above the
     // real client's 2 so there's still something left after filtering out protected submissions.
     private static final int AVAILABLE_SUBMISSIONS_REQUESTED = 4;
@@ -171,7 +171,7 @@ public class FullGameScenario {
     }
 
     /**
-     * Pads every submission's text to the player-client's 150-character input limit instead of a
+     * Pads every submission's text to the player-client's 30-word input limit instead of a
      * short one-liner, so the GameSession document grows the way it does in a real game.
      */
     public FullGameScenario realisticSubmissionText() {
@@ -955,14 +955,15 @@ public class FullGameScenario {
 
     /**
      * Returns the text as-is, or (with realisticSubmissionText) padded with filler prose up to the
-     * player-client's 150-character submission limit.
+     * player-client's 30-word submission limit.
      */
     private String storyText(String text) {
-        if (!realisticSubmissionText || text.length() >= MAX_SUBMISSION_LENGTH) {
+        String[] textWords = text.trim().split("\\s+");
+        if (!realisticSubmissionText || textWords.length >= MAX_SUBMISSION_WORDS) {
             return text;
         }
-        String padded = text + " " + SUBMISSION_FILLER;
-        return padded.substring(0, MAX_SUBMISSION_LENGTH);
+        String[] paddedWords = (text.trim() + " " + SUBMISSION_FILLER).split("\\s+");
+        return String.join(" ", java.util.Arrays.copyOf(paddedWords, Math.min(paddedWords.length, MAX_SUBMISSION_WORDS)));
     }
 
     /**

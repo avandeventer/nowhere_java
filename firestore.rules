@@ -1,0 +1,26 @@
+rules_version = '2';
+
+// Firestore security rules for project nowhere-af065.
+//
+// The backend writes everything through the Admin SDK, which ignores these rules. The two Angular
+// clients only READ, directly from Firestore:
+//   - gameSessions/{code}                                  (both clients: live game state)
+//   - gameSessions/{code}/rounds/.../phases/.../submissions (player client)
+// Everything else (userProfiles, maps, stories, feature flags) is only reached through the backend,
+// so clients are denied all access to it.
+//
+// TODO(auth phase 6): once both clients sign in with Firebase Auth (anonymous for players), change
+// the game-session read to `if request.auth != null`.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    match /gameSessions/{gameCode}/{document=**} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
