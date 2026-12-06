@@ -56,19 +56,37 @@ src/main/java/client/nowhere/
 |---|---|
 | `GameSession` | Top-level game; holds `GameState`, round number, player list, `AdventureMap`, `GameBoard` |
 | `GameState` | Enum driving the full state machine (see Phase Reference below) |
-| `ActiveGameStateSession` | Per-game server-side phase state; holds `TextSubmission[]` for the current phase |
+| `ActiveGameStateSession` | Per-game phase status on the game document: done flags for the current state (`isPlayerDone`, `donePhase`) and, for the whole game, who submitted in each writing phase (`submittedPlayers`, keyed `PHASE:round`). Submissions themselves live under `rounds/{round}/phases/{phase}/submissions` |
 | `ActivePlayerSession` | Per-player live state: `startTimer`, `contributionPhaseActive`, `writeTimerDone` |
-| `AdventureMap` | Holds `EncounterLabel[]` — the named locations players create in world setup |
+| `AdventureMap` | Holds `EncounterLabel[]` — the named locations players create in world setup. A game's copy is its own document at `gameSessions/{gameCode}/adventureMap/map` (`AdventureMapDAO`, `PhasePaths.adventureMapPath`), not on the GameSession document; `GameSessionDAO.getGame` loads it into `GameSession.adventureMap`. Clients don't read it from Firestore: each loads `GET /display` once at startup (the display text plus `adventureMapName`, which isn't stored) for the start screen's map name and the phone's "View Our World" drawer; preamble/ending text reaches the TV through the phase info's `phaseQuestion` |
 | `GameBoard` | `DungeonGrid`: a `Map<"x,y", Encounter>` representing the dungeon |
 | `Encounter` | A single cell on the grid; links to a `Story` and an `EncounterLabel` |
-| `Story` | A written scene: `prompt`, `authorId`, `selectedOptionId`, `Option[]`, `repercussions` |
+| `Story` | A written scene: `prompt`, `authorId`, `selectedOptionId`, `Option[]`, `repercussions`. Stored one document each at `gameSessions/{gameCode}/rounds/{round}/stories/{storyId}` (`StoryDAO`), not on the GameSession document; `GameSessionDAO.getGame` loads every round's stories into `GameSession.stories` in creation order |
 | `Option` | A proposed action: `optionText`, `successText`, `OutcomeFork[]` |
 | `TextSubmission` | A player's submission in a collaborative phase; has a `currentText` and `additions[]` |
 | `OutcomeType` / `OutcomeTypeWithLabel` | Describes what a player is assigned to write about in a given phase |
 | `Player` | A participant: `displayName`, `authorId`, `joinedAt`, `traits`, `playerCoordinates` |
 | `Repercussion` / `RepercussionType` | Stat changes that result from story outcomes |
-| `CollaborativeTextPhase` | Holds all `TextSubmission[]` for one phase keyed by `GameState` |
-| `CollaborativePhaseTypeInstructions` | Per-phase writing config: `phaseModeInstructions`, `contributionPhaseInstructions`, `characterLimit` |
+| `CollaborativeTextPhase` | In-memory view of one phase: its `TextSubmission[]` plus the votes for the current vote. Not stored as one object: `CollaborativeTextDAO` keeps each submission, ballot (`PlayerBallot`) and player's views in its own document under `gameSessions/{gameCode}/rounds/{round}/...phases/{phaseId}/`, by round (and encounter, for per-encounter votes) via `PhasePaths`. See `src/docs/.OUTCOMES.md`, "Where phase data lives" |
+| `CollaborativePhaseTypeInstructions` | Per-phase writing config: `phaseModeInstructions`, `contributionPhaseInstructions`, `wordLimit` (RAPID_FIRE 6, SHARE_TEXT 30, WRITE_EPILOGUES 50) |
+
+### Master adventure maps
+
+Global maps live in `/maps/{adventureId}`. Each user profile keeps its own copy at
+`userProfiles/{id}.maps.{adventureId}` = `{ adventureMap, saveGames }`. Some global maps are
+**master maps** (`nowhere.master-maps.adventure-ids`), edited by one or more **master profiles**
+(`nowhere.master-maps.master-profile-ids`) and kept in step for every user by `MasterAdventureMapSyncHelper`:
+
+- **Publish:** when a master profile edits a master map through `/user-profile/{id}/adventure-map`
+  (POST, PUT, `/location`, `/stat-type` or `/ritual-option`), the edited map is written to `/maps` with
+  `AdventureMap.version` one above the global version, and written back to that master's profile.
+  A direct `PUT /adventure-map` (global) also raises the version.
+- **Sync on login:** `GET /user-profile` replaces the profile's copy whose `version` is below the
+  global one. This includes master profiles, so each master starts from the others' latest edits. It writes only `maps.{id}.adventureMap`, so `saveGames` and the profile's other maps are
+  untouched. If the profile doesn't have the map, it is added with one new empty save game. The sync is a
+  **full overwrite**: that user's own edits to a master map are lost, and deletions the master makes reach
+  everyone. A sync failure is logged and never blocks login.
+- The edit endpoints don't authenticate, so anyone who sends a master profile id can publish.
 
 ---
 
@@ -168,6 +186,26 @@ index so no one writes about their own content.
 | `MAKE_CHOICE_VOTING` | Only players assigned to the current encounter vote |
 | `DEFINING_TRAITS_VOTING` | Each player selects from their own traits (no offset) |
 | `WRITE_EPILOGUES` | Player writes about the character at `index - offset` |
+
+Offsets come from `GameState.getOutcomeTypeOffset(playerCount)`. For a story written by player `a`
+in `WHAT_HAPPENS_HERE`:
+
+| Role | Who | Offset |
+|---|---|---|
+| Story owner (`Story.playerId`, plays it) | `a + 1` | `WHAT_HAPPENS_HERE` = 1 at every player count |
+| Owner lookup in `handleWhatHappensHere` | same player | `MAKE_CHOICE_VOTING` = −`WHAT_HAPPENS_HERE` |
+| `WHAT_CAN_WE_TRY` option writers | `a - 1`, and `a - 2` (>4 players) or `a` (≤4) | 1, and 2 or 0 |
+| `HOW_DOES_THIS_RESOLVE` outcome writer | `a - 3` (>4), `a - 2` (4), `a - 1` (3) | 3 / 2 / 1 |
+
+Two rules:
+- `MAKE_CHOICE_VOTING` must stay the negation of `WHAT_HAPPENS_HERE`. Otherwise stories go to a
+  different player than the one whose location they were written for, which is what happened in
+  5-player games before Aug 2026.
+- No writer may land on a story they own. With `WHAT_HAPPENS_HERE` at 2 for >4 players, every
+  5-player `HOW_DOES_THIS_RESOLVE` writer got their own story. With 3 players there is no free
+  seat, so the outcome writer doubles as the first option writer.
+
+`GameStateOffsetTest` checks both rules for 3–8 players; run it after changing any offset.
 
 ### Encounter Generation
 

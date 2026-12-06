@@ -1,11 +1,13 @@
 package client.nowhere.helper;
 
 import client.nowhere.dao.ActiveSessionDAO;
+import client.nowhere.dao.GameSessionDAO;
 import client.nowhere.model.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 
@@ -13,32 +15,55 @@ import java.util.List;
 public class ActiveSessionHelper {
 
     private final ActiveSessionDAO activeSessionDAO;
-    private final GameSessionHelper gameSessionHelper;
+    private final GameSessionDAO gameSessionDAO;
+    private final GameStateTransitionHelper gameStateTransitionHelper;
 
     @Autowired
-    public ActiveSessionHelper(ActiveSessionDAO activeSessionDAO, GameSessionHelper gameSessionHelper) {
+    public ActiveSessionHelper(ActiveSessionDAO activeSessionDAO, GameSessionDAO gameSessionDAO, GameStateTransitionHelper gameStateTransitionHelper) {
         this.activeSessionDAO = activeSessionDAO;
-        this.gameSessionHelper = gameSessionHelper;
+        this.gameSessionDAO = gameSessionDAO;
+        this.gameStateTransitionHelper = gameStateTransitionHelper;
     }
 
     public ActivePlayerSession update(ActivePlayerSession activeSession) {
         if (activeSession.isSetNextPlayerTurn() && !activeSession.getPlayerId().isEmpty()) {
             activeSession = nextPlayerTurn(activeSession.getGameCode(), activeSession.getPlayerId());
         }
-        return this.activeSessionDAO.update(activeSession);
+        return this.activeSessionDAO.updateActivePlayerSession(activeSession.getGameCode(), activeSession);
     }
 
     public void update(String gameCode, GameState gamePhase, String authorId, boolean isDone) {
-        boolean gameProgressionNeeded = this.activeSessionDAO.update(gameCode, gamePhase, authorId, isDone);
-        
+        update(gameCode, gamePhase, List.of(authorId), isDone);
+    }
+
+    /**
+     * Marks several players done in one write. If that finishes the phase, starts the transition in
+     * the background (GameStateTransitionHelper) and returns without waiting for it.
+     */
+    public void update(String gameCode, GameState gamePhase, Collection<String> authorIds, boolean isDone) {
+        if (authorIds.isEmpty()) {
+            return;
+        }
+        boolean gameProgressionNeeded = this.activeSessionDAO.updateActiveGameStateSession(gameCode, gamePhase, authorIds, isDone);
+
         if (gameProgressionNeeded && !gamePhase.equals(GameState.INIT)) {
-            System.out.println("All players are done, progressing game state via GameSessionHelper");
-            this.gameSessionHelper.updateToNextGameState(gameCode);
+            this.gameStateTransitionHelper.allPlayersDone(gameCode, gamePhase);
+        }
+    }
+
+    /** update(..., true) for a caller that has just read the game in gamePhase; see ActiveSessionDAO.markPlayersDoneInCheckedState. */
+    public void markDoneInCheckedState(String gameCode, GameState gamePhase, Collection<String> authorIds) {
+        if (authorIds.isEmpty()) {
+            return;
+        }
+        boolean gameProgressionNeeded = this.activeSessionDAO.markPlayersDoneInCheckedState(gameCode, gamePhase, authorIds);
+        if (gameProgressionNeeded && !gamePhase.equals(GameState.INIT)) {
+            this.gameStateTransitionHelper.allPlayersDone(gameCode, gamePhase);
         }
     }
 
     public ActivePlayerSession nextPlayerTurn(String gameCode, String currentTurnPlayerId) {
-        GameSession gameSession = gameSessionHelper.getGame(gameCode);
+        GameSession gameSession = gameSessionDAO.getGame(gameCode);
         ActivePlayerSession activePlayerSession = gameSession.getActivePlayerSession();
         activePlayerSession.setGameCode(gameCode);
 
@@ -73,7 +98,7 @@ public class ActiveSessionHelper {
     }
 
     public ActivePlayerSession setFirstPlayerTurn(String gameCode) {
-        GameSession gameSession = this.gameSessionHelper.getGame(gameCode);
+        GameSession gameSession = this.gameSessionDAO.getGame(gameCode);
         ActivePlayerSession activePlayerSession = gameSession.getActivePlayerSession();
         activePlayerSession.setGameCode(gameCode);
 
@@ -82,7 +107,7 @@ public class ActiveSessionHelper {
         activePlayerSession.setPlayerId(firstPlayerTurnId);
         activePlayerSession.setGameCode(gameCode);
         activePlayerSession.setSetNextPlayerTurn(false);
-        return activeSessionDAO.update(activePlayerSession);
+        return activeSessionDAO.updateActivePlayerSession(gameCode, activePlayerSession);
     }
 
     private List<Player> getPlayersInCurrentTurnOrder(GameSession gameSession, String currentTurnPlayerId) {

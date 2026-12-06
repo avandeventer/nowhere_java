@@ -37,9 +37,9 @@ public enum RepercussionType {
     ),
     COMPANION(
             "Companion",
-            "",
+            "Add companion",
             "Encountered entity joins you",
-            "Player will receive this Encounter as a Companion",
+            "Player will receive this companion",
             "#E60000"
     ),
     DESTINY(

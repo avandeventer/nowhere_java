@@ -1,23 +1,37 @@
 package client.nowhere.dao;
 
 import client.nowhere.exception.ResourceException;
-import client.nowhere.model.ActiveGameStateSession;
 import client.nowhere.model.ActivePlayerSession;
 import client.nowhere.model.GameSession;
 import client.nowhere.model.GameState;
+import client.nowhere.model.TransitionLock;
 
 import com.google.api.core.ApiFuture;
+import com.google.cloud.Timestamp;
 import com.google.cloud.firestore.DocumentReference;
 import com.google.cloud.firestore.DocumentSnapshot;
+import com.google.cloud.firestore.FieldMask;
+import com.google.cloud.firestore.FieldPath;
+import com.google.cloud.firestore.FieldValue;
 import com.google.cloud.firestore.Firestore;
 import com.google.cloud.firestore.WriteResult;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 
 @Component
 public class ActiveSessionDAO {
+
+    // A transition takes seconds; a lock older than this belongs to one that died mid-way
+    static final Duration TRANSITION_LOCK_TTL = Duration.ofMinutes(2);
 
     private final Firestore db;
 
@@ -26,8 +40,8 @@ public class ActiveSessionDAO {
         this.db = db;
     }
 
-    public ActivePlayerSession update(ActivePlayerSession activeSession) {
-        DocumentReference gameSessionRef = db.collection("gameSessions").document(activeSession.getGameCode());
+    public ActivePlayerSession updateActivePlayerSession(String gameCode, ActivePlayerSession activeSession) {
+        DocumentReference gameSessionRef = db.collection("gameSessions").document(gameCode);
 
         ActivePlayerSession activeSessionToUpdate = new ActivePlayerSession();
         try {
@@ -47,49 +61,152 @@ public class ActiveSessionDAO {
         return activeSessionToUpdate;
     }
 
-    public boolean update(String gameCode, GameState gamePhase, String authorId, boolean isDone) {
-        DocumentReference gameSessionRef = db.collection("gameSessions").document(gameCode);
+    public boolean updateActiveGameStateSession(String gameCode, GameState gamePhase, String authorId, boolean isDone) {
+        return updateActiveGameStateSession(gameCode, gamePhase, List.of(authorId), isDone);
+    }
 
+    /**
+     * Marks every player in authorIds done for gamePhase, and returns true if every player is now
+     * done in the game's current state (the caller then locks and starts the transition). Returns
+     * false without writing if the game has already moved past gamePhase.
+     *
+     * No transaction: every player in a phase marks themselves done at about the same time, and a
+     * transaction on the one game document made them queue behind each other (~6s for the last
+     * LOCATION_VOTING voter). Instead each request blindly writes just its own players' fields, then
+     * reads the done flags back. Two requests can both see everyone done; lockTransition lets only
+     * one of them start the transition. A write that lands after the game moved on is ignored by the
+     * "everyone done" check because it is stamped with gamePhase (ActiveGameStateSession.donePhase).
+     */
+    public boolean updateActiveGameStateSession(String gameCode, GameState gamePhase, Collection<String> authorIds, boolean isDone) {
+        DocumentReference gameSessionRef = db.collection("gameSessions").document(gameCode);
+        GameSession before = readFields(gameSessionRef, "gameState");
+        if (!gamePhase.equals(before.getGameState())) {
+            System.out.println("Players " + authorIds + " update skipped - game phase mismatch. Expected: " + gamePhase + ", Current: " + before.getGameState());
+            return false;
+        }
+        return markDoneAndCheck(gameSessionRef, gamePhase, authorIds, isDone);
+    }
+
+    /**
+     * updateActiveGameStateSession without its first read, for a caller that read the game in
+     * gamePhase moments ago (VotingHelper). If the game moved on in between, the stale flags are
+     * stamped with gamePhase, so they don't count towards the new state.
+     */
+    public boolean markPlayersDoneInCheckedState(String gameCode, GameState gamePhase, Collection<String> authorIds) {
+        return markDoneAndCheck(db.collection("gameSessions").document(gameCode), gamePhase, authorIds, true);
+    }
+
+    private boolean markDoneAndCheck(DocumentReference gameSessionRef, GameState gamePhase, Collection<String> authorIds, boolean isDone) {
+        if (isDone && !authorIds.isEmpty()) {
+            List<Object> fieldsAndValues = new ArrayList<>();
+            for (String authorId : authorIds) {
+                fieldsAndValues.add(FieldPath.of("activeGameStateSession", "isPlayerDone", authorId));
+                fieldsAndValues.add(true);
+                fieldsAndValues.add(FieldPath.of("activeGameStateSession", "donePhase", authorId));
+                fieldsAndValues.add(gamePhase.name());
+            }
+            await(gameSessionRef.update((FieldPath) fieldsAndValues.get(0), fieldsAndValues.get(1),
+                    fieldsAndValues.subList(2, fieldsAndValues.size()).toArray()));
+            System.out.println("Players " + authorIds + " marked as done in " + gamePhase);
+        }
+
+        GameSession after = readFields(gameSessionRef, "gameState", "players", "activeGameStateSession");
+        return gamePhase.equals(after.getGameState()) && after.areAllPlayersDoneInCurrentState();
+    }
+
+    /**
+     * Records that authorId submitted their own text in the phase submissionKey names
+     * (ActiveGameStateSession.submissionKey). A blind arrayUnion of one field, so players don't
+     * contend with each other and a repeat submission changes nothing.
+     */
+    public void markSubmitted(String gameCode, String submissionKey, String authorId) {
+        DocumentReference gameSessionRef = db.collection("gameSessions").document(gameCode);
+        await(gameSessionRef.update(FieldPath.of("activeGameStateSession", "submittedPlayers", submissionKey),
+                FieldValue.arrayUnion(authorId)));
+    }
+
+    /**
+     * Locks the transition out of the game's current state, so only one request runs it. With
+     * expectedState set, locks only if the game is still in that state. Fails (empty) while
+     * another live lock for the current state exists. Also turns on the clients' loading indicator.
+     *
+     * started=true is for a caller that runs the transition itself right away (PUT /game/next);
+     * false for one handed to the background, which calls startTransition when it actually begins.
+     */
+    public Optional<String> lockTransition(String gameCode, GameState expectedState, boolean started) {
+        DocumentReference gameSessionRef = db.collection("gameSessions").document(gameCode);
+        return await(db.runTransaction(transaction -> {
+            DocumentSnapshot snapshot = transaction.getAll(new DocumentReference[]{gameSessionRef}, FieldMask.of("gameState", "transitionLock")).get().getFirst();
+            GameSession game = FirestoreDAOUtil.mapGameSession(snapshot);
+            if (game.getGameState() == null || (expectedState != null && !expectedState.equals(game.getGameState()))) {
+                return Optional.<String>empty();
+            }
+            if (isLiveLock(game.getTransitionLock(), game.getGameState())) {
+                System.out.println("Transition out of " + game.getGameState() + " in game " + gameCode + " is already locked (" + game.getTransitionLock().getLockId() + ")");
+                return Optional.<String>empty();
+            }
+            Timestamp now = Timestamp.now();
+            String lockId = UUID.randomUUID().toString();
+            TransitionLock lock = new TransitionLock(lockId, game.getGameState().name(), now, started ? now : null);
+            transaction.update(gameSessionRef,
+                    "transitionLock", lock,
+                    "activePlayerSession.nextGameStateLoading", true);
+            return Optional.of(lockId);
+        }));
+    }
+
+    /**
+     * Marks a background transition's lock as started. Returns false if the lock is gone (the
+     * transition failed and released it, or a later one replaced it) or already started (a
+     * redelivered Cloud Task), in which case the caller must not run the transition.
+     */
+    public boolean startTransition(String gameCode, String lockId) {
+        DocumentReference gameSessionRef = db.collection("gameSessions").document(gameCode);
+        return await(db.runTransaction(transaction -> {
+            DocumentSnapshot snapshot = transaction.getAll(new DocumentReference[]{gameSessionRef}, FieldMask.of("transitionLock")).get().getFirst();
+            TransitionLock lock = FirestoreDAOUtil.mapGameSession(snapshot).getTransitionLock();
+            if (lock == null || !lockId.equals(lock.getLockId()) || lock.getStartedAt() != null) {
+                return false;
+            }
+            transaction.update(gameSessionRef, "transitionLock.startedAt", Timestamp.now());
+            return true;
+        }));
+    }
+
+    /** Removes the lock once its transition has finished or failed, if it is still that lock. */
+    public void unlockTransition(String gameCode, String lockId) {
+        DocumentReference gameSessionRef = db.collection("gameSessions").document(gameCode);
+        await(db.runTransaction(transaction -> {
+            DocumentSnapshot snapshot = transaction.getAll(new DocumentReference[]{gameSessionRef}, FieldMask.of("transitionLock")).get().getFirst();
+            TransitionLock lock = FirestoreDAOUtil.mapGameSession(snapshot).getTransitionLock();
+            if (lock != null && lockId.equals(lock.getLockId())) {
+                transaction.update(gameSessionRef,
+                        "transitionLock", FieldValue.delete(),
+                        "activePlayerSession.nextGameStateLoading", false);
+            }
+            return null;
+        }));
+    }
+
+    static boolean isLiveLock(TransitionLock lock, GameState currentState) {
+        return lock != null
+                && currentState.name().equals(lock.getFromState())
+                && lock.getLockedAt() != null
+                && lock.getLockedAt().toDate().toInstant().plus(TRANSITION_LOCK_TTL).isAfter(Instant.now());
+    }
+
+    private GameSession readFields(DocumentReference gameSessionRef, String... fields) {
+        DocumentSnapshot snapshot = await(db.getAll(new DocumentReference[]{gameSessionRef}, FieldMask.of(fields))).getFirst();
+        return FirestoreDAOUtil.mapGameSession(snapshot);
+    }
+
+    private static <T> T await(ApiFuture<T> future) {
         try {
-            // Use Firestore transaction to ensure atomicity and prevent race conditions
-            return db.runTransaction(transaction -> {
-                DocumentSnapshot gameSession = transaction.get(gameSessionRef).get();
-                GameSession game = FirestoreDAOUtil.mapGameSession(gameSession);
-                ActiveGameStateSession activeSessionToUpdate = game.getActiveGameStateSession();
-                
-                // Early return if player is already done (idempotency check)
-                Boolean currentDoneStatus = activeSessionToUpdate.getIsPlayerDone().get(authorId);
-                if ((currentDoneStatus != null && currentDoneStatus) || !gamePhase.equals(game.getGameState())) {
-                    // Player already done or game phase has changed, return false (no progression needed)
-                    if (currentDoneStatus != null && currentDoneStatus) {
-                        System.out.println("Player " + authorId + " already marked as done, skipping duplicate update");
-                        return game.areAllPlayersDone();
-                    } else {
-                        System.out.println("Player " + authorId + " update skipped - game phase mismatch. Expected: " + gamePhase + ", Current: " + game.getGameState());
-                    }
-                    return false; // No progression needed
-                }
-                
-                // Process the update only if player is not already done
-                if (isDone) {
-                    activeSessionToUpdate.getIsPlayerDone().put(authorId, true);
-                    System.out.println("Player " + authorId + " marked as done");
-                    
-                    // Check if all players are done - if so, we'll need to progress the game
-                    if (game.areAllPlayersDone()) {
-                        System.out.println("All players are done - game progression needed");
-                        // Don't progress here - just mark that progression is needed
-                        // The helper layer will handle the actual progression
-                    }
-                }
-                
-                // Update only the active game state session
-                transaction.update(gameSessionRef, "activeGameStateSession", activeSessionToUpdate);
-                return game.areAllPlayersDone(); // Return true if progression needed, false otherwise
-            }).get();
-            
-        } catch (InterruptedException | ExecutionException e) {
-            e.printStackTrace();
+            return future.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ResourceException("Interrupted while updating the game state session", e);
+        } catch (ExecutionException e) {
             throw new ResourceException("Failed to update game state session", e);
         }
     }

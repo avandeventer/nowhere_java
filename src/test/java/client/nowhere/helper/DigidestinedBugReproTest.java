@@ -1,5 +1,8 @@
 package client.nowhere.helper;
 
+import client.nowhere.util.GameReads;
+import client.nowhere.util.InMemoryCollaborativeTextDAO;
+
 import client.nowhere.dao.*;
 import client.nowhere.model.*;
 import org.junit.jupiter.api.BeforeEach;
@@ -23,8 +26,7 @@ public class DigidestinedBugReproTest {
 
     @Mock
     private GameSessionDAO gameSessionDAO;
-    @Mock
-    private CollaborativeTextDAO collaborativeTextDAO;
+    private InMemoryCollaborativeTextDAO collaborativeTextDAO;
     @Mock
     private AdventureMapDAO adventureMapDAO;
     @Mock
@@ -44,11 +46,11 @@ public class DigidestinedBugReproTest {
     @BeforeEach
     void setUp() {
         MockitoAnnotations.openMocks(this);
+        collaborativeTextDAO = new InMemoryCollaborativeTextDAO();
         collaborativeTextHelper = new CollaborativeTextHelper(
                 gameSessionDAO, collaborativeTextDAO, adventureMapDAO,
                 adventureMapHelper, storyDAO, featureFlagHelper, outcomeTypeHelper, activeSessionDAO,
-                endingDAO
-        );
+                endingDAO, GameReads.gameReadHelper(gameSessionDAO, storyDAO, adventureMapDAO));
     }
 
     @Test
@@ -92,7 +94,7 @@ public class DigidestinedBugReproTest {
         gameSession.setPlayers(List.of(player));
         gameSession.setStories(List.of(story));
 
-        when(gameSessionDAO.getGame("TEST1")).thenReturn(gameSession);
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> gameSession);
 
         List<OutcomeType> outcomeTypes = collaborativeTextHelper.getOutcomeTypes("TEST1", playerId);
 

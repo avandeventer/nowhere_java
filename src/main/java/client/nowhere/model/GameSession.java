@@ -1,9 +1,10 @@
 package client.nowhere.model;
 
-import client.nowhere.helper.CollaborativeTextHelper;
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.google.cloud.firestore.annotation.Exclude;
+import org.checkerframework.checker.nullness.qual.NonNull;
 
 import java.util.*;
-import java.util.stream.Collectors;
 
 public class GameSession {
 
@@ -12,6 +13,8 @@ public class GameSession {
     GameState gameState;
     ActivePlayerSession activePlayerSession;
     ActiveGameStateSession activeGameStateSession;
+    // Set while a game state transition is running; see TransitionLock
+    TransitionLock transitionLock;
     List<Story> stories;
     AdventureMap adventureMap;
     boolean didWeSucceed = false;
@@ -26,14 +29,13 @@ public class GameSession {
     GameMode gameMode = GameMode.TOWN_MODE;
     GameBoard gameBoard = new GameBoard();
 
-    // Collaborative text phases for world-building
-    Map<String, CollaborativeTextPhase> collaborativeTextPhases;
+    // Collaborative text phases are not stored here: see CollaborativeTextDAO
+    // (gameSessions/{code}/rounds/{round}/...) and PhasePaths.
 
     public GameSession() {
         if(this.activeGameStateSession == null) {
             this.activeGameStateSession = new ActiveGameStateSession(this.gameCode);
         }
-        this.collaborativeTextPhases = new HashMap<>();
         this.saveGameId = "";
     }
 
@@ -44,7 +46,6 @@ public class GameSession {
         this.activeGameStateSession = new ActiveGameStateSession(gameCode);
         this.adventureMap = new AdventureMap();
         this.rituals = new ArrayList<>();
-        this.collaborativeTextPhases = new HashMap<>();
         this.gameBoard = new GameBoard();
     }
 
@@ -96,10 +97,14 @@ public class GameSession {
         this.activePlayerSession = activePlayerSession;
     }
 
+    // Stories are stored one document each under rounds/{round}/stories (StoryDAO), not on the
+    // game document. GameReadHelper.getFullGame fills this list; Jackson still sends it to clients.
+    @Exclude
     public List<Story> getStories() {
         return stories;
     }
 
+    @Exclude
     public void setStories(List<Story> stories) {
         this.stories = stories;
     }
@@ -112,10 +117,30 @@ public class GameSession {
         this.activeGameStateSession = activeGameStateSession;
     }
 
+    public TransitionLock getTransitionLock() {
+        return transitionLock;
+    }
+
+    public void setTransitionLock(TransitionLock transitionLock) {
+        this.transitionLock = transitionLock;
+    }
+
+    /** True once every player is marked done in the game's current state (see ActiveGameStateSession.donePhase). */
+    public boolean areAllPlayersDoneInCurrentState() {
+        Map<String, String> donePhase = this.getActiveGameStateSession() == null ? null : this.getActiveGameStateSession().getDonePhase();
+        return donePhase != null && this.getGameState() != null && this.getPlayers() != null
+                && this.getPlayers().stream()
+                        .allMatch(player -> this.getGameState().name().equals(donePhase.get(player.getAuthorId())));
+    }
+
+    // Stored as its own document (PhasePaths.adventureMapPath, AdventureMapDAO), not on the game
+    // document. GameReadHelper fills it in; Jackson still sends it in GET /game.
+    @Exclude
     public AdventureMap getAdventureMap() {
         return adventureMap;
     }
 
+    @Exclude
     public void setAdventureMap(AdventureMap adventureMap) {
         this.adventureMap = adventureMap;
     }
@@ -188,22 +213,6 @@ public class GameSession {
         this.totalPointsTowardsVictory = totalPointsTowardsVictory;
     }
 
-    public Map<String, CollaborativeTextPhase> getCollaborativeTextPhases() {
-        return collaborativeTextPhases;
-    }
-
-    public void setCollaborativeTextPhases(Map<String, CollaborativeTextPhase> collaborativeTextPhases) {
-        this.collaborativeTextPhases = collaborativeTextPhases;
-    }
-
-    public CollaborativeTextPhase getCollaborativeTextPhase(String phaseId) {
-        return collaborativeTextPhases.get(phaseId);
-    }
-
-    public void addCollaborativeTextPhase(CollaborativeTextPhase phase) {
-        this.collaborativeTextPhases.put(phase.getPhaseId(), phase);
-    }
-
     public void skipAdventureMapCreateMode() {
         this.gameState = GameState.PREAMBLE;
     }
@@ -242,10 +251,7 @@ public class GameSession {
             return null;
         }
 
-        List<Player> sortedPlayers = players.stream()
-                .filter(player -> player.getJoinedAt() != null)
-                .sorted(Comparator.comparing(Player::getJoinedAt))
-                .toList();
+        List<Player> sortedPlayers = getPlayersSortedByJoinedAt();
 
         int playerIndex = -1;
         for (int i = 0; i < sortedPlayers.size(); i++) {
@@ -262,9 +268,20 @@ public class GameSession {
         return new PlayerSortResult(sortedPlayers, playerIndex, new Player(), sortedPlayers.get(playerIndex));
     }
 
+    @JsonIgnore
+    @Exclude
+    public @NonNull List<Player> getPlayersSortedByJoinedAt() {
+        return players.stream()
+                .filter(player -> player.getJoinedAt() != null)
+                .sorted(Comparator.comparing(Player::getJoinedAt))
+                .toList();
+    }
+
+    // Derived from stories + gameBoard; excluded so Firestore doesn't persist a stale copy of a story.
+    @Exclude
     public Story getStoryAtCurrentPlayerCoordinates() {
         Encounter encounter = gameBoard.getEncounterAtPlayerCoordinates();
-        if (encounter == null || encounter.storyId == null) {
+        if (encounter == null || encounter.storyId == null || stories == null) {
             return null;
         }
 

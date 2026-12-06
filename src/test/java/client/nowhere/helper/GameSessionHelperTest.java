@@ -1,7 +1,10 @@
 package client.nowhere.helper;
 
+import client.nowhere.util.GameReads;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -22,15 +25,18 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.argThat;
 import org.mockito.ArgumentCaptor;
+import org.mockito.ArgumentMatcher;
 import org.mockito.Mock;
+
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import org.mockito.MockitoAnnotations;
 
+import client.nowhere.util.InMemoryCollaborativeTextDAO;
 import client.nowhere.util.TestJsonLoader;
 
 import static client.nowhere.model.GameState.GENERATE_OCCUPATION_AUTHORS;
@@ -61,8 +67,7 @@ public class GameSessionHelperTest {
     @Mock
     private AdventureMapDAO adventureMapDAO;
 
-    @Mock
-    private CollaborativeTextDAO collaborativeTextDAO;
+    private InMemoryCollaborativeTextDAO collaborativeTextDAO;
 
     @Mock
     private FeatureFlagHelper featureFlagHelper;
@@ -84,17 +89,26 @@ public class GameSessionHelperTest {
     @BeforeEach
     void setup() {
         MockitoAnnotations.openMocks(this);
+        collaborativeTextDAO = new InMemoryCollaborativeTextDAO();
         // Construct real CollaborativeTextHelper with mocked DAOs
         collaborativeTextHelper = new CollaborativeTextHelper(
                 gameSessionDAO, collaborativeTextDAO, adventureMapDAO,
                 adventureMapHelper, storyDAO, featureFlagHelper, outcomeTypeHelper,
-                activeSessionDAO, endingDAO
-        );
+                activeSessionDAO, endingDAO, GameReads.gameReadHelper(gameSessionDAO, storyDAO, adventureMapDAO));
         // Construct GameSessionHelper with real CollaborativeTextHelper
         gameSessionHelper = new GameSessionHelper(
                 gameSessionDAO, adventureMapDAO, storyDAO, endingDAO,
-                userProfileHelper, featureFlagHelper, collaborativeTextHelper
-        );
+                userProfileHelper, featureFlagHelper, collaborativeTextHelper,
+                activeSessionDAO, GameReads.gameReadHelper(gameSessionDAO, storyDAO, adventureMapDAO));
+    }
+
+    /**
+     * Loads a captured game session fixture and seeds the phases embedded in it into the in-memory DAO.
+     */
+    private GameSession loadGame(String fileName) throws IOException {
+        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson(fileName);
+        collaborativeTextDAO.seedFromFixture(gameSession, fileName);
+        return gameSession;
     }
 
     @ParameterizedTest(name = "{3}")
@@ -109,7 +123,7 @@ public class GameSessionHelperTest {
         List<Player> players = createPlayers(playerCount);
         GameSession gameSession = createGameSession(currentGameState, playerIdAssignments, players, playedStoryPlayerIds);
 
-        when(gameSessionDAO.getGame(anyString())).thenAnswer(invocation -> deepCopy(gameSession));
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> deepCopy(gameSession));
         when(gameSessionDAO.getPlayers(anyString())).thenReturn(players);
         when(gameSessionDAO.updateGameSession(any())).thenAnswer(invocation -> invocation.getArgument(0));
         when(storyDAO.getStories(anyString())).thenAnswer(invocation -> gameSession.getStories());
@@ -349,6 +363,7 @@ public class GameSessionHelperTest {
         session.setGameCode("test123");
         session.setGameState(state);
         session.setPlayers(players);
+        session.setActivePlayerSession(new ActivePlayerSession());
         ActiveGameStateSession activeGameStateSession = new ActiveGameStateSession();
         players.forEach(player -> activeGameStateSession.getIsPlayerDone().put(player.getAuthorId(), true));
         session.setActiveGameStateSession(activeGameStateSession);
@@ -433,7 +448,7 @@ public class GameSessionHelperTest {
         List<Location> locations = createTestLocations(players);
         gameSession.getAdventureMap().setLocations(locations);
         
-        when(gameSessionDAO.getGame(anyString())).thenAnswer(invocation -> deepCopy(gameSession));
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> deepCopy(gameSession));
         when(gameSessionDAO.getPlayers(anyString())).thenReturn(players);
         when(gameSessionDAO.updateGameSession(any())).thenAnswer(invocation -> invocation.getArgument(0));
         when(gameSessionDAO.updatePlayer(any(Player.class))).thenAnswer(invocation -> {
@@ -558,7 +573,7 @@ public class GameSessionHelperTest {
         gameSession.setUserProfileId(userId);
         
         // Mock the dependencies
-        when(gameSessionDAO.getGame(anyString())).thenAnswer(invocation -> deepCopy(gameSession));
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> deepCopy(gameSession));
         when(gameSessionDAO.getPlayers(anyString())).thenReturn(players);
         when(gameSessionDAO.updateGameSession(any())).thenAnswer(invocation -> invocation.getArgument(0));
 
@@ -603,6 +618,7 @@ public class GameSessionHelperTest {
         copy.setPlayers(new ArrayList<>(session.getPlayers()));
         copy.setStories(session.getStories());
         copy.setActiveGameStateSession(session.getActiveGameStateSession());
+        copy.setActivePlayerSession(session.getActivePlayerSession());
         copy.setAdventureMap(session.getAdventureMap());
         copy.setUserProfileId(session.getUserProfileId());
 
@@ -639,7 +655,7 @@ public class GameSessionHelperTest {
             List<String> expectedOutcomeDisplay
     ) throws Exception {
         // Arrange - Load test data from JSON
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson(testFileName);
+        GameSession gameSession = loadGame(testFileName);
         gameSession.getGameBoard().getPlayerCoordinates().setxCoordinate(xCoordinate);
         gameSession.getGameBoard().getPlayerCoordinates().setyCoordinate(yCoordinate);
         gameSession.setGameState(startingGameState);
@@ -650,11 +666,8 @@ public class GameSessionHelperTest {
         assertNotNull(currentStory, "Story at current coordinates should exist");
 
         if(!selectedOptionId.isEmpty()) {
-            gameSession.getCollaborativeTextPhase(
-                    String.valueOf(startingGameState.getPhaseId())).addPlayerVote(
-                    new PlayerVote("", "", selectedOptionId, 1
-                    )
-            );
+            collaborativeTextDAO.putVotes(PhasePaths.phasePath(gameSession, startingGameState.getPhaseId()),
+                    PhasePaths.voteScope(gameSession), "", List.of(new PlayerVote("", "", selectedOptionId, 1)));
         }
 
         // Mock the dependencies
@@ -663,8 +676,9 @@ public class GameSessionHelperTest {
         gameSession.getGameBoard().getPlayerCoordinates().setyCoordinate(yCoordinate);
 
         when(gameSessionDAO.getGame(gameCode))
-                .thenReturn(gameSession)
-                .thenAnswer(invocation -> existingGameSession);
+                .thenReturn(GameReads.gameDocumentOnly(gameSession))
+                .thenAnswer(invocation -> GameReads.gameDocumentOnly(existingGameSession));
+        GameReads.stubStoriesAndMap(storyDAO, adventureMapDAO, code -> gameSession);
         when(gameSessionDAO.updateGameSession(any(GameSession.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
         when(featureFlagHelper.getFlagValue("locationVoting")).thenReturn(true);
@@ -696,16 +710,21 @@ public class GameSessionHelperTest {
         // Assert - Verify repercussion side effects
         if (!expectedUpdatedPlayerIds.isEmpty()) {
             for (String playerId : expectedUpdatedPlayerIds) {
-                verify(gameSessionDAO).updatePlayer(argThat(p -> playerId.equals(p.getAuthorId())));
+                assertPlayerPersisted(p -> playerId.equals(p.getAuthorId()));
             }
-            verify(activeSessionDAO).update(any(ActivePlayerSession.class));
         }
+
+        // updateActivePlayerSession is only called when a phase handler produces repercussion/
+        // outcome-display content (i.e. anything asserted via expectedUpdatedPlayerIds or
+        // expectedOutcomeDisplay).
+        boolean expectContentUpdate = !expectedUpdatedPlayerIds.isEmpty() || !expectedOutcomeDisplay.isEmpty();
+        ArgumentCaptor<ActivePlayerSession> activeSessionCaptor = ArgumentCaptor.forClass(ActivePlayerSession.class);
+        verify(activeSessionDAO, times(expectContentUpdate ? 1 : 0))
+                .updateActivePlayerSession(eq(gameSession.getGameCode()), activeSessionCaptor.capture());
 
         // Assert - Verify outcome display
         if (!expectedOutcomeDisplay.isEmpty()) {
-            ArgumentCaptor<ActivePlayerSession> outcomeCaptor = ArgumentCaptor.forClass(ActivePlayerSession.class);
-            verify(activeSessionDAO).update(outcomeCaptor.capture());
-            assertEquals(expectedOutcomeDisplay, outcomeCaptor.getValue().getOutcomeDisplay());
+            assertEquals(expectedOutcomeDisplay, activeSessionCaptor.getValue().getOutcomeDisplay());
         }
     }
 
@@ -729,7 +748,7 @@ public class GameSessionHelperTest {
             String testFileName
     ) throws Exception {
         // Arrange - Load test data from JSON
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson(testFileName);
+        GameSession gameSession = loadGame(testFileName);
         gameSession.getGameBoard().getPlayerCoordinates().setxCoordinate(xCoordinate);
         gameSession.getGameBoard().getPlayerCoordinates().setyCoordinate(yCoordinate);
         gameSession.setGameState(startingGameState);
@@ -742,8 +761,9 @@ public class GameSessionHelperTest {
 
         // Mock the dependencies
         when(gameSessionDAO.getGame(gameCode))
-                .thenReturn(gameSession)
-                .thenAnswer(invocation -> TestJsonLoader.loadGameSessionFromJson(testFileName));
+                .thenReturn(GameReads.gameDocumentOnly(gameSession))
+                .thenAnswer(invocation -> GameReads.gameDocumentOnly(TestJsonLoader.loadGameSessionFromJson(testFileName)));
+        GameReads.stubStoriesAndMap(storyDAO, adventureMapDAO, code -> gameSession);
         when(gameSessionDAO.updateGameSession(any(GameSession.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
         when(featureFlagHelper.getFlagValue("includeTraits")).thenReturn(true);
@@ -873,7 +893,7 @@ public class GameSessionHelperTest {
                         0,
 
                         GameState.NAVIGATE_WINNER,
-                        GameState.MAKE_PARTNER_CHOICE_VOTING,
+                        GameState.MAKE_CHOICE_VOTING,  //Forced, was MAKE_PARTNER_CHOICE_VOTING
                         0,
                         0,
                         "MAKE_PARTNER_CHOICE_VOTING.json",
@@ -897,7 +917,7 @@ public class GameSessionHelperTest {
                         "",
                         0,
                         GameState.NAVIGATE_WINNER,
-                        GameState.MAKE_PARTNER_CHOICE_VOTING,
+                        GameState.MAKE_CHOICE_VOTING, //Forced, was MAKE_PARTNER_CHOICE_VOTING
                         1,
                         0,
                         "MAKE_PARTNER_CHOICE_VOTING_Not_Initialized.json",
@@ -909,7 +929,7 @@ public class GameSessionHelperTest {
                         "",
                         0,
                         GameState.MAKE_OUTCOME_CHOICE_WINNER,
-                        GameState.MAKE_PARTNER_CHOICE_VOTING,
+                        GameState.MAKE_CHOICE_VOTING, //Forced, was MAKE_PARTNER_CHOICE_VOTING
                         1,
                         0,
                         "MAKE_PARTNER_CHOICE_VOTING_Not_Initialized.json",
@@ -957,7 +977,7 @@ public class GameSessionHelperTest {
                         "",
                         0,
                         GameState.MAKE_OUTCOME_CHOICE_WINNER,
-                        GameState.MAKE_PARTNER_CHOICE_VOTING,
+                        GameState.MAKE_CHOICE_VOTING, //Forced, was MAKE_PARTNER_CHOICE_VOTING
                         4,
                         0,
                         "MAKE_PARTNER_CHOICE_VOTING_Round2_FourPlayers.json",
@@ -973,6 +993,18 @@ public class GameSessionHelperTest {
                         7,
                         0,
                         "MAKE_PARTNER_CHOICE_VOTING_Round2_FourPlayers_Ending.json",
+                        List.of(),
+                        List.of()
+                ),
+                Arguments.of(
+                        "No forks so transitions to make outcome choice winner",
+                        "6ff5e6f5-c9e6-444c-8913-d6a69b33b6ac", // Option with no forks, but partner hasn't voted yet
+                        1,
+                        GameState.MAKE_CHOICE_VOTING,
+                        GameState.MAKE_OUTCOME_CHOICE_WINNER,
+                        4,
+                        0,
+                        "MAKE_CHOICE_VOTING_WHY.json",
                         List.of(),
                         List.of()
                 )
@@ -995,13 +1027,14 @@ public class GameSessionHelperTest {
             GameState expectedFinalState
     ) throws Exception {
         // Arrange
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson(testFileName);
+        GameSession gameSession = loadGame(testFileName);
         gameSession.setGameState(GameState.MAKE_OUTCOME_CHOICE_WINNER);
         String gameCode = gameSession.getGameCode();
 
         when(gameSessionDAO.getGame(gameCode))
-                .thenReturn(gameSession)
-                .thenAnswer(invocation -> TestJsonLoader.loadGameSessionFromJson(testFileName));
+                .thenReturn(GameReads.gameDocumentOnly(gameSession))
+                .thenAnswer(invocation -> GameReads.gameDocumentOnly(TestJsonLoader.loadGameSessionFromJson(testFileName)));
+        GameReads.stubStoriesAndMap(storyDAO, adventureMapDAO, code -> gameSession);
         when(gameSessionDAO.updateGameSession(any(GameSession.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
         when(featureFlagHelper.getFlagValue("includeTraits")).thenReturn(true);
@@ -1028,4 +1061,17 @@ public class GameSessionHelperTest {
         );
     }
 
+    // Phase handlers persist the players they change in one gameSessionDAO.updatePlayers call; these
+    // collect every player passed to it (across calls) for assertions.
+    @SuppressWarnings("unchecked")
+    private List<Player> persistedPlayers() {
+        ArgumentCaptor<Collection<Player>> captor = ArgumentCaptor.forClass(Collection.class);
+        verify(gameSessionDAO, atLeast(0)).updatePlayers(anyString(), captor.capture());
+        return captor.getAllValues().stream().flatMap(Collection::stream).toList();
+    }
+
+    private void assertPlayerPersisted(ArgumentMatcher<Player> matcher) {
+        assertTrue(persistedPlayers().stream().anyMatch(matcher::matches),
+                "Expected a player matching the assertion to be persisted via updatePlayers");
+    }
 }

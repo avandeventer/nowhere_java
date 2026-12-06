@@ -14,14 +14,11 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
+import client.nowhere.dao.*;
 import client.nowhere.model.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
-import client.nowhere.dao.AdventureMapDAO;
-import client.nowhere.dao.EndingDAO;
-import client.nowhere.dao.GameSessionDAO;
-import client.nowhere.dao.StoryDAO;
 import client.nowhere.exception.GameStateException;
 import client.nowhere.exception.ResourceException;
 import io.netty.util.internal.StringUtil;
@@ -38,6 +35,8 @@ public class GameSessionHelper {
     private final UserProfileHelper userProfileHelper;
     private final FeatureFlagHelper featureFlagHelper;
     private final CollaborativeTextHelper collaborativeTextHelper;
+    private final ActiveSessionDAO activeSessionDAO;
+    private final GameReadHelper gameReadHelper;
 
     @Autowired
     public GameSessionHelper(
@@ -47,7 +46,9 @@ public class GameSessionHelper {
             EndingDAO endingDAO,
             UserProfileHelper userProfileHelper,
             FeatureFlagHelper featureFlagHelper,
-            CollaborativeTextHelper collaborativeTextHelper
+            CollaborativeTextHelper collaborativeTextHelper,
+            ActiveSessionDAO activeSessionDAO,
+            GameReadHelper gameReadHelper
     ) {
         this.gameSessionDAO = gameSessionDAO;
         this.adventureMapDAO = adventureMapDAO;
@@ -56,11 +57,17 @@ public class GameSessionHelper {
         this.userProfileHelper = userProfileHelper;
         this.featureFlagHelper = featureFlagHelper;
         this.collaborativeTextHelper = collaborativeTextHelper;
+        this.activeSessionDAO = activeSessionDAO;
+        this.gameReadHelper = gameReadHelper;
     }
 
     public GameSession createGameSession(String userProfileId, String adventureId, String saveGameId, Integer storiesToWritePerRound, Integer storiesToPlayPerRound, GameMode gameMode) {
         AdventureMap adventureMap = StringUtil.isNullOrEmpty(adventureId) ? null : adventureMapDAO.get(userProfileId, adventureId);
         return gameSessionDAO.createGameSession(generateSessionCode(), userProfileId, adventureMap, saveGameId, storiesToWritePerRound, storiesToPlayPerRound, gameMode);
+    }
+
+    public void deleteGame(String gameCode) {
+        gameSessionDAO.deleteGame(gameCode);
     }
 
     public GameSession createDebugGameSession(GameSession gameSession) {
@@ -80,17 +87,28 @@ public class GameSessionHelper {
             gameSession.getActiveGameStateSession().setGameCode(newGameCode);
         }
 
-        return gameSessionDAO.createGameSession(gameSession);
+        gameSessionDAO.createGameSession(gameSession);
+        if (gameSession.getStories() != null && !gameSession.getStories().isEmpty()) {
+            int roundNumber = gameSession.getRoundNumber() == null ? 0 : gameSession.getRoundNumber();
+            storyDAO.createStories(newGameCode, gameSession.getStories(), roundNumber);
+        }
+        return gameReadHelper.getFullGame(newGameCode);
     }
 
     public GameSession adminUpdateGameSession(GameSession gameSession) {
-        GameSession newGameSession = gameSessionDAO.getGame(gameSession.getGameCode());
+        GameSession newGameSession = gameReadHelper.getFullGame(gameSession.getGameCode());
         newGameSession.setGameState(gameSession.getGameState());
         return updateGameSession(newGameSession, false);
     }
 
+    /**
+     * Runs the transition out of the current state. Callers go through GameStateTransitionHelper, which
+     * locks the transition first (and turns on the clients' loading indicator) so it runs once.
+     */
     public GameSession updateToNextGameState(String gameCode) {
-        GameSession gameSession = gameSessionDAO.getGame(gameCode);
+        // The phase handlers work on every story and the map
+        GameSession gameSession = gameReadHelper.getFullGame(gameCode);
+
         if (gameSession.getGameState().equals(INIT)) {
             if (!gameSession.areAllPlayersDone()) {
                 throw new GameStateException("Some players are still working on their character!");
@@ -103,7 +121,9 @@ public class GameSessionHelper {
     }
 
     public GameSession updateGameSession(GameSession gameSession, boolean isTestMode) {
+        // Only the stored state and players are compared and reset here
         GameSession existingSession = gameSessionDAO.getGame(gameSession.getGameCode());
+
         boolean locationVoting = featureFlagHelper.getFlagValue("locationVoting");
 
         if(existingSession.getGameState().equals(gameSession.getGameState())) {
@@ -111,7 +131,7 @@ public class GameSessionHelper {
         }
 
         try {
-            PhaseBaseInfo phaseBaseInfo = gameSession.getGameState().getPhaseBaseInfo("", gameSession.getRoundNumber(), gameSession.getAdventureMap().getGameSessionDisplay());
+            PhaseBaseInfo phaseBaseInfo = gameSession.getGameState().getPhaseBaseInfo("", gameSession.getRoundNumber(), gameSession.getAdventureMap().getGameSessionDisplay(), gameSession.getPlayersSortedByJoinedAt());
 
             List<Player> players = existingSession.getPlayers();
             ActiveGameStateSession gameStateSession =
@@ -147,12 +167,10 @@ public class GameSessionHelper {
                     gameSession.setGameStateToNext();
                     break;
                 case GENERATE_OCCUPATION_AUTHORS:
-                    players.forEach(player -> {
-                        player.setBasePlayerStats(
-                                gameSession.getAdventureMap().getStatTypes(), 4
-                        );
-                        gameSessionDAO.updatePlayer(player);
-                    });
+                    players.forEach(player -> player.setBasePlayerStats(
+                            gameSession.getAdventureMap().getStatTypes(), 4
+                    ));
+                    gameSessionDAO.updatePlayers(gameSession.getGameCode(), players);
                     gameSession.setPlayers(players);
                     assignLocationOptionAuthors(gameSession, players);
                     gameSession.setGameStateToNext();
@@ -260,11 +278,11 @@ public class GameSessionHelper {
                     }
                     break;
                 case MAKE_PARTNER_CHOICE_WINNER:
-                    CollaborativeTextPhase makePartnerPhase = gameSession.getCollaborativeTextPhase(MAKE_PARTNER_CHOICE_VOTING.name());
-                    if (makePartnerPhase == null || makePartnerPhase.getPlayerVotes() == null || makePartnerPhase.getPlayerVotes().isEmpty()) {
+                    CollaborativeTextPhase makePartnerPhase = collaborativeTextHelper.loadPhase(gameSession, MAKE_PARTNER_CHOICE_VOTING);
+                    if (makePartnerPhase.getPlayerVotes().isEmpty()) {
                         gameSession.setGameState(MAKE_CHOICE_VOTING);
                     } else {
-                        collaborativeTextHelper.initializeAcceptPartnerChoiceVoting(gameSession);
+                        collaborativeTextHelper.initializeAcceptPartnerChoiceVoting(gameSession, makePartnerPhase);
                         gameSession.setGameState(ACCEPT_PARTNER_CHOICE_VOTING);
                     }
                     break;
@@ -276,8 +294,9 @@ public class GameSessionHelper {
                         collaborativeTextHelper.handleRoundZeroBoard(gameSession);
                         ActivePlayerSession playerSession = gameSession.getActivePlayerSession();
                         playerSession.setGameCode(gameSession.getGameCode());
+                        // handleRoundZeroBoard just wrote the board and its stories
                         GameSession refreshedSession = gameSessionDAO.getGame(gameSession.getGameCode());
-                        Location playerLocation = refreshedSession.getStoryAtCurrentPlayerCoordinates().getLocation();
+                        Location playerLocation = gameReadHelper.getCurrentEncounterStory(refreshedSession).getLocation();
                         collaborativeTextHelper.setLocationTraitOutcomeDisplay(gameSession.getPlayers(), playerLocation, playerSession);
                         gameSession.setGameState(NAVIGATE_WINNER);
                     } else if (locationVoting && gameSession.getRoundNumber() >= 2) {
@@ -439,6 +458,9 @@ public class GameSessionHelper {
                 .filter(story -> story.getOptions().stream().anyMatch(option -> option.getOutcomeAuthorId().isEmpty()))
                 .collect(Collectors.toSet());
         
+        // Stories given an outcome author, written together once every story is assigned
+        List<Story> assignedStories = new ArrayList<>();
+
         // Process stories ensuring fair distribution
         while (!remainingStories.isEmpty()) {
             boolean anyStoryAssigned = false;
@@ -496,7 +518,7 @@ public class GameSessionHelper {
                     options.forEach(option -> option.setOutcomeAuthorId(authorId));
                     outcomeAuthorCount.put(authorId, outcomeAuthorCount.get(authorId) + options.size());
                     
-                    storyDAO.updateStory(story);
+                    assignedStories.add(story);
                     remainingStories.remove(story);
                     anyStoryAssigned = true;
                 }
@@ -507,6 +529,7 @@ public class GameSessionHelper {
                 break;
             }
         }
+        storyDAO.updateStories(assignedStories);
     }
     
     private Optional<Player> findAuthorWithFewestAssignments(
@@ -557,6 +580,8 @@ public class GameSessionHelper {
             authorOutcomeCount.put(player.getAuthorId(), 0);
         }
 
+        // Stories given an author, written together once every story is assigned
+        List<Story> assignedStories = new ArrayList<>();
         while (!remainingUnwrittenStories.isEmpty()) {
             for (Story unwrittenStory : new ArrayList<>(remainingUnwrittenStories)) {
                 String playerId = unwrittenStory.getPlayerId();
@@ -591,11 +616,12 @@ public class GameSessionHelper {
                     unwrittenStory.getOptions().get(1).setOptionText(UUID.randomUUID().toString());
                 }
 
-                storyDAO.updateStory(unwrittenStory);
+                assignedStories.add(unwrittenStory);
                 authorStoryCount.put(selectedAuthor.getAuthorId(), authorStoryCount.get(selectedAuthor.getAuthorId()) + 1);
                 remainingUnwrittenStories.remove(unwrittenStory);
             }
         }
+        storyDAO.updateStories(assignedStories);
     }
 
     /**
@@ -641,7 +667,7 @@ public class GameSessionHelper {
         player.setGameCode(player.getGameCode().toUpperCase(Locale.ROOT));
 
         GameSession gameSession =
-                this.gameSessionDAO.getGame(player.getGameCode());
+                this.gameReadHelper.getGameWithMap(player.getGameCode());
 
         List<Player> alreadyJoinedPlayers = gameSession.getPlayers();
 
@@ -671,8 +697,9 @@ public class GameSessionHelper {
         return this.gameSessionDAO.getPlayers(gameCode);
     }
 
+    /** GET /game: the game with every story and its map, as clients expect */
     public GameSession getGame(String gameCode) {
-        return this.gameSessionDAO.getGame(gameCode);
+        return this.gameReadHelper.getFullGame(gameCode);
     }
 
     public Player updatePlayer(Player player) {
@@ -704,17 +731,19 @@ public class GameSessionHelper {
     }
 
     private boolean shouldSkipPartnerChoicePhases(GameSession gameSession, Story nextEncounterStory) {
-        if(gameSession.getRoundNumber() == 0) return true;
-        if (nextEncounterStory == null) return true;
-        if (!nextEncounterStory.getPartnerIds().isEmpty()) return true;
+        return true;
 
-        String storyPlayerId = nextEncounterStory.getPlayerId();
-        Player storyPlayer = gameSession.getPlayers().stream()
-                .filter(p -> p.getAuthorId().equals(storyPlayerId))
-                .findFirst().orElse(null);
-        if (storyPlayer == null || storyPlayer.getSelectedLocationId() == null) return true;
-
-        return getAvailablePartnersAtLocation(
-                gameSession, storyPlayer.getSelectedLocationId(), storyPlayerId).isEmpty();
+//        if(gameSession.getRoundNumber() == 0) return true;
+//        if (nextEncounterStory == null) return true;
+//        if (!nextEncounterStory.getPartnerIds().isEmpty()) return true;
+//
+//        String storyPlayerId = nextEncounterStory.getPlayerId();
+//        Player storyPlayer = gameSession.getPlayers().stream()
+//                .filter(p -> p.getAuthorId().equals(storyPlayerId))
+//                .findFirst().orElse(null);
+//        if (storyPlayer == null || storyPlayer.getSelectedLocationId() == null) return true;
+//
+//        return getAvailablePartnersAtLocation(
+//                gameSession, storyPlayer.getSelectedLocationId(), storyPlayerId).isEmpty();
     }
 }

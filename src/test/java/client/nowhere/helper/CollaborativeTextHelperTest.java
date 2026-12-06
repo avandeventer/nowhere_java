@@ -1,5 +1,6 @@
 package client.nowhere.helper;
 
+import client.nowhere.util.GameReads;
 import static client.nowhere.model.GameState.*;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -10,6 +11,7 @@ import static org.mockito.Mockito.*;
 
 import client.nowhere.dao.*;
 import client.nowhere.model.*;
+import client.nowhere.util.InMemoryCollaborativeTextDAO;
 import client.nowhere.util.TestJsonLoader;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -17,11 +19,14 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.ArgumentMatcher;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
 import java.io.IOException;
+import java.util.Collection;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -36,8 +41,7 @@ public class CollaborativeTextHelperTest {
     @Mock
     private GameSessionDAO gameSessionDAO;
 
-    @Mock
-    private CollaborativeTextDAO collaborativeTextDAO;
+    private InMemoryCollaborativeTextDAO collaborativeTextDAO;
 
     @Mock
     private AdventureMapDAO adventureMapDAO;
@@ -65,24 +69,46 @@ public class CollaborativeTextHelperTest {
     @BeforeEach
     void setUp() {
         MockitoAnnotations.openMocks(this);
+        collaborativeTextDAO = new InMemoryCollaborativeTextDAO();
         // Manually construct with real OutcomeTypeHelper
         collaborativeTextHelper = new CollaborativeTextHelper(
                 gameSessionDAO, collaborativeTextDAO, adventureMapDAO,
                 adventureMapHelper, storyDAO, featureFlagHelper, outcomeTypeHelper, activeSessionDAO,
-                endingDAO
-        );
+                endingDAO, GameReads.gameReadHelper(gameSessionDAO, storyDAO, adventureMapDAO));
     }
 
     // ===== HELPER METHODS FOR LOADING TEST DATA =====
 
     /**
-     * Loads a CollaborativeTextPhase from the GameSession's collaborativeTextPhases map.
-     * @param gameSession The GameSession containing the phases
+     * Loads a captured game session fixture and seeds the phases embedded in it into the in-memory DAO.
+     */
+    private GameSession loadGame(String fileName) throws IOException {
+        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson(fileName);
+        collaborativeTextDAO.seedFromFixture(gameSession, fileName);
+        return gameSession;
+    }
+
+    /**
+     * Loads a CollaborativeTextPhase from the in-memory DAO.
+     * @param gameSession The GameSession the phase belongs to
      * @param phaseId The phase ID (e.g., "HOW_DOES_THIS_RESOLVE", "WHAT_HAPPENS_HERE")
-     * @return The CollaborativeTextPhase for the given phase ID
+     * @return The CollaborativeTextPhase for the given phase ID, or null if nothing was stored for it
      */
     private CollaborativeTextPhase getPhaseFromGameSession(GameSession gameSession, String phaseId) {
-        return gameSession.getCollaborativeTextPhases().get(phaseId);
+        CollaborativeTextPhase phase = collaborativeTextDAO.phase(gameSession, GameState.valueOf(phaseId));
+        return phase.getSubmissions().isEmpty() && phase.getPlayerVotes().isEmpty() ? null : phase;
+    }
+
+    private void addSubmission(GameSession gameSession, GameState phaseId, TextSubmission submission) {
+        collaborativeTextDAO.putSubmissions(PhasePaths.phasePath(gameSession, phaseId), List.of(submission));
+    }
+
+    /** Appends a vote to the voter's existing ballot, like CollaborativeTextPhase.addPlayerVote. */
+    private void addVote(GameSession gameSession, GameState phaseId, PlayerVote vote) {
+        List<PlayerVote> ballot = new ArrayList<>(collaborativeTextDAO.allVotes(phaseId).getOrDefault(vote.getPlayerId(), List.of()));
+        ballot.add(vote);
+        collaborativeTextDAO.putVotes(PhasePaths.phasePath(gameSession, phaseId),
+                PhasePaths.voteScope(gameSession), vote.getPlayerId(), ballot);
     }
 
     // ===== HOW_DOES_THIS_RESOLVE TESTS =====
@@ -90,7 +116,7 @@ public class CollaborativeTextHelperTest {
     @Test
     void testCalculateWinningSubmission_HOW_DOES_THIS_RESOLVE_ReturnsSubmissionsWithoutParents() throws IOException {
         // Arrange
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson("HOW_DOES_THIS_RESOLVE_START.json");
+        GameSession gameSession = loadGame("HOW_DOES_THIS_RESOLVE_START.json");
         String gameCode = gameSession.getGameCode();
         String phaseId = HOW_DOES_THIS_RESOLVE.name();
 
@@ -98,8 +124,7 @@ public class CollaborativeTextHelperTest {
         assertNotNull(phase, "HOW_DOES_THIS_RESOLVE phase should exist in test data");
 
         // Mock the dependencies
-        when(gameSessionDAO.getGame(gameCode)).thenReturn(gameSession);
-        when(collaborativeTextDAO.getCollaborativeTextPhase(gameCode, phaseId)).thenReturn(phase);
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> gameSession);
 
         // Act
         List<TextSubmission> winningSubmissions = collaborativeTextHelper.calculateWinningSubmission(gameCode);
@@ -134,14 +159,13 @@ public class CollaborativeTextHelperTest {
     @Test
     void testCalculateWinningSubmission_HOW_DOES_THIS_RESOLVE_GroupsByOutcomeType() throws IOException {
         // Arrange
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson("HOW_DOES_THIS_RESOLVE_START.json");
+        GameSession gameSession = loadGame("HOW_DOES_THIS_RESOLVE_START.json");
         String gameCode = gameSession.getGameCode();
         String phaseId = HOW_DOES_THIS_RESOLVE.name();
 
         CollaborativeTextPhase phase = getPhaseFromGameSession(gameSession, phaseId);
 
-        when(gameSessionDAO.getGame(gameCode)).thenReturn(gameSession);
-        when(collaborativeTextDAO.getCollaborativeTextPhase(gameCode, phaseId)).thenReturn(phase);
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> gameSession);
 
         // Act
         List<TextSubmission> winningSubmissions = collaborativeTextHelper.calculateWinningSubmission(gameCode);
@@ -182,7 +206,7 @@ public class CollaborativeTextHelperTest {
             Map<String, List<String>> expectedStoryPlayerIds
     ) throws IOException {
         // Arrange
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson(jsonFileName);
+        GameSession gameSession = loadGame(jsonFileName);
         gameSession.setGameState(GameState.WHAT_HAPPENS_HERE_WINNER);
 
         String gameCode = gameSession.getGameCode();
@@ -194,8 +218,7 @@ public class CollaborativeTextHelperTest {
             return;
         }
 
-        when(gameSessionDAO.getGame(gameCode)).thenReturn(gameSession);
-        when(collaborativeTextDAO.getCollaborativeTextPhase(gameCode, phaseId)).thenReturn(phase);
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> gameSession);
 
         // Act
         List<TextSubmission> winningSubmissions = collaborativeTextHelper.calculateWinningSubmission(gameCode);
@@ -231,11 +254,8 @@ public class CollaborativeTextHelperTest {
                     "additions size mismatch for submission " + submission.getSubmissionId());
         }
 
-        // Verify storyDAO.createStory was called for each winning submission
-        ArgumentCaptor<Story> storyCaptor = ArgumentCaptor.forClass(Story.class);
-        verify(storyDAO, times(gameSession.getPlayers().size())).createStory(storyCaptor.capture());
-
-        List<Story> createdStories = storyCaptor.getAllValues();
+        // Verify one story was created per player, in a single storyDAO.createStories call
+        List<Story> createdStories = createdStories();
         assertEquals(gameSession.getPlayers().size(), createdStories.size(),
                 "Should have " + gameSession.getPlayers().size() + " stories created via StoryDAO");
 
@@ -358,6 +378,116 @@ public class CollaborativeTextHelperTest {
         );
     }
 
+    private static Stream<Arguments> provideWhatHappensHereLocationVotingPlayerCounts() {
+        return Stream.of(
+                // Forward assignment (writer -> location of player at +WHAT_HAPPENS_HERE offset) and the
+                // reverse lookup that sets story.playerId (MAKE_CHOICE_VOTING offset, defined as the
+                // negation of WHAT_HAPPENS_HERE's) must be inverses at every player count. Found by
+                // auditing FINISHED_GAME.json, where a 5-player game used +2 forward and -1 reverse, so
+                // stories landed one join-order slot away from whoever selected that location.
+                Arguments.of("Three players - story assigned to correct player", 3, 1),
+                Arguments.of("Four players - story assigned to correct player", 4, 1),
+                Arguments.of("Five players - story assigned to correct player", 5, 1),
+                Arguments.of("Six players - story assigned to correct player", 6, 1)
+        );
+    }
+
+    /**
+     * Verifies that in a locationVoting-enabled game, every Story created by
+     * handleWhatHappensHereStreamlined is assigned to the player who actually selected that
+     * story's location, at every player count (see provideWhatHappensHereLocationVotingPlayerCounts).
+     */
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("provideWhatHappensHereLocationVotingPlayerCounts")
+    void testCalculateWinningSubmission_WHAT_HAPPENS_HERE_LocationVoting_AssignsStoryToCorrectPlayer(
+            String scenarioName,
+            int numPlayers,
+            int expectedOffset
+    ) throws IOException {
+        // Arrange - each player voted for their own distinct location (index i -> Location i)
+        List<Player> players = new ArrayList<>();
+        List<Location> locations = new ArrayList<>();
+        for (int i = 0; i < numPlayers; i++) {
+            Location location = new Location("location-" + i, "Location " + i);
+            locations.add(location);
+
+            Player player = new Player();
+            player.setAuthorId("player-" + i);
+            player.setUserName("Player" + i);
+            player.setJoinedAt(new Date(1_000L * i));
+            player.setSelectedLocationId(location.getId());
+            players.add(player);
+        }
+
+        // Writer i is assigned to write about whichever location was selected by the player at
+        // (i + offset) % numPlayers - see distributeEncounterLabelsByLocation, and the
+        // "WHAT_HAPPENS_HERE - Round 1, Players have chosen locations" scenario in
+        // provideOutcomeTypeDistributionScenarios which verifies this forward assignment already
+        // holds for this exact fixture shape.
+        int whatHappensHereOffset = WHAT_HAPPENS_HERE.getOutcomeTypeOffset(numPlayers);
+        assertEquals(expectedOffset, whatHappensHereOffset,
+                "This test assumes the " + numPlayers + "-player WHAT_HAPPENS_HERE offset of " + expectedOffset);
+
+        List<TextSubmission> submissions = new ArrayList<>();
+        for (int i = 0; i < numPlayers; i++) {
+            Player writer = players.get(i);
+            Player assignedTarget = players.get((i + whatHappensHereOffset) % numPlayers);
+
+            OutcomeType locationOutcome = new OutcomeType(assignedTarget.getSelectedLocationId(),
+                    "Location for " + assignedTarget.getUserName());
+            locationOutcome.setSubTypes(new ArrayList<>(List.of(
+                    new OutcomeType("encounter-" + i, "Encounter written by " + writer.getUserName()))));
+
+            TextSubmission submission = new TextSubmission();
+            submission.setSubmissionId("submission-" + i);
+            submission.setAuthorId(writer.getAuthorId());
+            submission.setCurrentText("Story written by " + writer.getUserName());
+            submission.setOutcomeTypeWithLabel(locationOutcome);
+            submissions.add(submission);
+        }
+
+        AdventureMap adventureMap = new AdventureMap();
+        adventureMap.setLocations(locations);
+
+        GameSession gameSession = new GameSession("TESTCODE", GameState.WHAT_HAPPENS_HERE_WINNER);
+        gameSession.setPlayers(players);
+        gameSession.setAdventureMap(adventureMap);
+
+        CollaborativeTextPhase phase = new CollaborativeTextPhase(WHAT_HAPPENS_HERE.name(), "", PhaseType.SUBMISSION);
+        phase.setSubmissions(submissions);
+        collaborativeTextDAO.seedPhase(gameSession, WHAT_HAPPENS_HERE, phase);
+
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> gameSession);
+        when(featureFlagHelper.getFlagValue("locationVoting")).thenReturn(true);
+
+        // Act
+        collaborativeTextHelper.calculateWinningSubmission(gameSession);
+
+        // Assert - every created Story's assigned player should actually have selected that
+        // story's location. This is the exact invariant that broke in the real play test: Andy's
+        // Beard's selectedLocationId didn't match the location of the story he was assigned.
+        List<Story> createdStories = createdStories();
+        assertEquals(numPlayers, createdStories.size());
+
+        Map<String, Player> playersById = players.stream()
+                .collect(Collectors.toMap(Player::getAuthorId, p -> p));
+
+        for (Story story : createdStories) {
+            Player assignedPlayer = playersById.get(story.getPlayerId());
+            assertNotNull(assignedPlayer, "Story assigned to unknown player id: " + story.getPlayerId());
+
+            System.out.println("Story written by " + story.getAuthorId()
+                    + " -> assigned to " + story.getPlayerId()
+                    + " (selectedLocationId=" + assignedPlayer.getSelectedLocationId() + ")"
+                    + " at location " + story.getLocation().getId());
+
+            assertEquals(story.getLocation().getId(), assignedPlayer.getSelectedLocationId(),
+                    "Story at location " + story.getLocation().getId() + " was assigned to player "
+                            + story.getPlayerId() + ", whose selectedLocationId is "
+                            + assignedPlayer.getSelectedLocationId() + " instead");
+        }
+    }
+
     // ===== LOCATION_VOTING TESTS =====
 
     @ParameterizedTest(name = "{0}")
@@ -365,10 +495,11 @@ public class CollaborativeTextHelperTest {
     void testCalculateWinningSubmission_LOCATION_VOTING_SetsSelectedLocationIdOnPlayers(
             String scenarioName,
             String jsonFileName,
-            Map<String, String> expectedPlayerLocationIds
+            Map<String, String> expectedPlayerLocationIds,
+            Map<String, List<String>> expectedNewLocationTraitLabels
     ) throws IOException {
         // Arrange
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson(jsonFileName);
+        GameSession gameSession = loadGame(jsonFileName);
         gameSession.setGameState(GameState.LOCATION_WINNING);
 
         String gameCode = gameSession.getGameCode();
@@ -377,19 +508,24 @@ public class CollaborativeTextHelperTest {
         CollaborativeTextPhase phase = getPhaseFromGameSession(gameSession, phaseId);
         assertNotNull(phase, "LOCATION_VOTING phase should exist in test data");
 
-        when(gameSessionDAO.getGame(gameCode)).thenReturn(gameSession);
-        when(collaborativeTextDAO.getCollaborativeTextPhase(gameCode, phaseId)).thenReturn(phase);
+        // Snapshot each player's trait count before the location traits are applied, so we can
+        // confirm only the expected number of new traits were appended (and none for players
+        // whose selected location has no traits to grant).
+        Map<String, Integer> initialTraitCounts = gameSession.getPlayers().stream()
+                .collect(Collectors.toMap(Player::getAuthorId, p -> p.getTraits() == null ? 0 : p.getTraits().size()));
+
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> gameSession);
 
         // Act
         collaborativeTextHelper.calculateWinningSubmission(gameCode);
 
-        // Assert - verify updatePlayer was called once per voting player with the correct selectedLocationId
-        ArgumentCaptor<Player> playerCaptor = ArgumentCaptor.forClass(Player.class);
-        verify(gameSessionDAO, times(expectedPlayerLocationIds.size())).updatePlayer(playerCaptor.capture());
-
-        List<Player> updatedPlayers = playerCaptor.getAllValues();
-        Map<String, String> actualPlayerLocationIds = updatedPlayers.stream()
-                .collect(Collectors.toMap(Player::getAuthorId, Player::getSelectedLocationId));
+        // Assert - every voting player is persisted (in one updatePlayers call, together with any
+        // location traits) with the correct selectedLocationId.
+        List<Player> updatedPlayers = persistedPlayers();
+        Map<String, Player> actualPlayersById = updatedPlayers.stream()
+                .collect(Collectors.toMap(Player::getAuthorId, p -> p, (first, second) -> second));
+        Map<String, String> actualPlayerLocationIds = actualPlayersById.entrySet().stream()
+                .collect(Collectors.toMap(Map.Entry::getKey, e -> e.getValue().getSelectedLocationId()));
 
         System.out.println("=== " + scenarioName + " ===");
         for (Map.Entry<String, String> expected : expectedPlayerLocationIds.entrySet()) {
@@ -397,6 +533,30 @@ public class CollaborativeTextHelperTest {
             System.out.println("Player " + expected.getKey() + " -> " + actualLocationId);
             assertEquals(expected.getValue(), actualLocationId,
                     "selectedLocationId mismatch for player " + expected.getKey());
+        }
+
+        // Assert - players receive the Trait(s) tied to the Location they selected, and players
+        // whose location has no traits are left untouched.
+        for (Map.Entry<String, List<String>> expected : expectedNewLocationTraitLabels.entrySet()) {
+            String playerId = expected.getKey();
+            List<String> expectedNewLabels = expected.getValue();
+
+            Player actualPlayer = actualPlayersById.get(playerId);
+            assertNotNull(actualPlayer, "Expected an updatePlayer call for player " + playerId);
+
+            List<String> actualTraitLabels = actualPlayer.getTraits() == null
+                    ? List.of()
+                    : actualPlayer.getTraits().stream().map(Trait::getTraitLabel).toList();
+            System.out.println("Player " + playerId + " traits -> " + actualTraitLabels);
+
+            for (String expectedLabel : expectedNewLabels) {
+                assertTrue(actualTraitLabels.contains(expectedLabel),
+                        "Expected player " + playerId + " to have gained the trait '" + expectedLabel + "'");
+            }
+
+            int expectedTraitCount = initialTraitCounts.getOrDefault(playerId, 0) + expectedNewLabels.size();
+            assertEquals(expectedTraitCount, actualTraitLabels.size(),
+                    "Unexpected trait count for player " + playerId + " after location voting");
         }
     }
 
@@ -409,6 +569,29 @@ public class CollaborativeTextHelperTest {
                                 "d0d63d8f-5f82-43ab-ac42-c7592c3a717a", "8a67c4c0-27cb-4b15-bdb6-fe27bbedd6eb", // Andy -> Farmlands
                                 "e6e4b325-d91a-430f-a122-dfcde7747b49", "8a67c4c0-27cb-4b15-bdb6-fe27bbedd6eb", // Joe -> Farmlands
                                 "cf271094-3ace-4c41-9475-0cd665ed3d4d", "8645ee4c-611e-47ee-85d8-0edc73985613"  // Byron -> Tavern
+                        ),
+                        // None of these locations have traits, so no player should gain any new trait.
+                        Map.of(
+                                "d0d63d8f-5f82-43ab-ac42-c7592c3a717a", List.<String>of(), // Andy -> Farmlands
+                                "e6e4b325-d91a-430f-a122-dfcde7747b49", List.<String>of(), // Joe -> Farmlands
+                                "cf271094-3ace-4c41-9475-0cd665ed3d4d", List.<String>of()  // Byron -> Tavern
+                        )
+                ),
+                Arguments.of(
+                        "LOCATION_VOTING - Sets selectedLocationId and location traits from each player's vote",
+                        "LOCATION_VOTING_TRAITS.json",
+                        Map.of(
+                                "d3225e29-bb90-42f9-b49c-d7136a0b76eb", "8c2deb15-33ff-4e08-867a-841ddce26502", // Andy -> From The Schoolhouse to A Wide Winding River
+                                "5b1dc1a0-1b21-479b-a6e8-18a395137029", "8c2deb15-33ff-4e08-867a-841ddce26502", // Joe -> From The Feast at the Pyre to A Wide Winding River
+                                "a5f68eb4-9efb-4299-b824-88e588e91eb8", "2a033cf6-af28-4d45-b925-edfc86c79866", // Kirsten -> From The Knights Academy to A Twisting Wizard's Tower
+                                "51c71cda-cabe-40fb-b2f4-4aa686e9b56f", "8c2deb15-33ff-4e08-867a-841ddce26502" // Byron -> From The Knights Academy to A Wide Winding River
+                        ),
+                        // A Wide Winding River grants "Nature Nerd"; A Twisting Wizard's Tower has no traits.
+                        Map.of(
+                                "d3225e29-bb90-42f9-b49c-d7136a0b76eb", List.of("Nature Nerd"), // Andy -> A Wide Winding River
+                                "5b1dc1a0-1b21-479b-a6e8-18a395137029", List.of("Nature Nerd"), // Joe -> A Wide Winding River
+                                "a5f68eb4-9efb-4299-b824-88e588e91eb8", List.<String>of(),       // Kirsten -> A Twisting Wizard's Tower
+                                "51c71cda-cabe-40fb-b2f4-4aa686e9b56f", List.of("Nature Nerd")  // Byron -> A Wide Winding River
                         )
                 )
         );
@@ -426,7 +609,7 @@ public class CollaborativeTextHelperTest {
             int expectedWinningSubmissionCount
     ) throws IOException {
         // Arrange
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson(jsonFileName);
+        GameSession gameSession = loadGame(jsonFileName);
         gameSession.setGameState(gameState);
 
         String gameCode = gameSession.getGameCode();
@@ -437,8 +620,7 @@ public class CollaborativeTextHelperTest {
             return;
         }
 
-        when(gameSessionDAO.getGame(gameCode)).thenReturn(gameSession);
-        when(collaborativeTextDAO.getCollaborativeTextPhase(gameCode, phaseId)).thenReturn(phase);
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> gameSession);
 
         // Act
         List<TextSubmission> winningSubmissions = collaborativeTextHelper.calculateWinningSubmission(gameCode);
@@ -506,7 +688,7 @@ public class CollaborativeTextHelperTest {
             GameState expectedGameState
     ) throws IOException {
         // Arrange
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson(jsonFileName);
+        GameSession gameSession = loadGame(jsonFileName);
         gameSession.setGameState(expectedGameState);
         String gameCode = gameSession.getGameCode();
         String phaseId = expectedGameState.name();
@@ -514,8 +696,7 @@ public class CollaborativeTextHelperTest {
         CollaborativeTextPhase phase = getPhaseFromGameSession(gameSession, phaseId);
         List<Story> stories = gameSession.getStories().stream().filter(story -> !story.isVisited()).toList();
 
-        when(gameSessionDAO.getGame(gameCode)).thenReturn(gameSession);
-        when(collaborativeTextDAO.getCollaborativeTextPhase(gameCode, phaseId)).thenReturn(phase);
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> gameSession);
 
         // Act
         List<TextSubmission> winningSubmissions = collaborativeTextHelper.calculateWinningSubmission(gameCode);
@@ -649,14 +830,13 @@ public class CollaborativeTextHelperTest {
     @Test
     void testWinningSubmissions_HaveValidOutcomeTypeSubTypes() throws IOException {
         // Arrange
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson("HOW_DOES_THIS_RESOLVE_START.json");
+        GameSession gameSession = loadGame("HOW_DOES_THIS_RESOLVE_START.json");
         String gameCode = gameSession.getGameCode();
         String phaseId = HOW_DOES_THIS_RESOLVE.name();
 
         CollaborativeTextPhase phase = getPhaseFromGameSession(gameSession, phaseId);
 
-        when(gameSessionDAO.getGame(gameCode)).thenReturn(gameSession);
-        when(collaborativeTextDAO.getCollaborativeTextPhase(gameCode, phaseId)).thenReturn(phase);
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> gameSession);
 
         // Act
         List<TextSubmission> winningSubmissions = collaborativeTextHelper.calculateWinningSubmission(gameCode);
@@ -697,15 +877,14 @@ public class CollaborativeTextHelperTest {
             List<ExpectedEnding> expectedEndings
     ) throws IOException {
         // Arrange
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson(jsonFileName);
+        GameSession gameSession = loadGame(jsonFileName);
         gameSession.setGameState(GameState.WRITE_EPILOGUES);
         String gameCode = gameSession.getGameCode();
         String phaseId = GameState.WRITE_EPILOGUES.name();
 
         CollaborativeTextPhase phase = getPhaseFromGameSession(gameSession, phaseId);
 
-        when(gameSessionDAO.getGame(gameCode)).thenReturn(gameSession);
-        when(collaborativeTextDAO.getCollaborativeTextPhase(gameCode, phaseId)).thenReturn(phase);
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> gameSession);
         when(storyDAO.getAuthorStoriesByStoryId(anyString(), anyString())).thenReturn(List.of());
 
         // Act
@@ -761,15 +940,14 @@ public class CollaborativeTextHelperTest {
             List<String> expectedOutcomeDisplayMessages,
             String gameFile
     ) throws IOException {
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson(gameFile);
+        GameSession gameSession = loadGame(gameFile);
         gameSession.getGameBoard().getPlayerCoordinates().setxCoordinate(xCoordinate);
         gameSession.getGameBoard().getPlayerCoordinates().setyCoordinate(0);
         String gameCode = gameSession.getGameCode();
 
-        gameSession.getCollaborativeTextPhase(GameState.MAKE_CHOICE_VOTING.name())
-                .addPlayerVote(new PlayerVote("", "", votedOptionId, 1));
+        addVote(gameSession, GameState.MAKE_CHOICE_VOTING, new PlayerVote("", "", votedOptionId, 1));
 
-        when(gameSessionDAO.getGame(gameCode)).thenReturn(gameSession);
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> gameSession);
 
         System.out.println("=== " + scenarioName + " ===");
 
@@ -778,20 +956,20 @@ public class CollaborativeTextHelperTest {
         for (Map.Entry<String, String> entry : expectedTraitLabelByPlayerId.entrySet()) {
             String playerId = entry.getKey();
             String expectedLabel = entry.getValue();
-            verify(gameSessionDAO).updatePlayer(argThat(p ->
+            assertPlayerPersisted(p ->
                     playerId.equals(p.getAuthorId()) &&
                     p.getTraits() != null &&
                     p.getTraits().stream().anyMatch(t -> expectedLabel.equals(t.getTraitLabel()))
-            ));
+            );
         }
         for (Map.Entry<String, String> entry : expectedTitleLabelByPlayerId.entrySet()) {
             String playerId = entry.getKey();
             String expectedLabel = entry.getValue();
-            verify(gameSessionDAO).updatePlayer(argThat(p ->
+            assertPlayerPersisted(p ->
                     playerId.equals(p.getAuthorId()) &&
                         p.getTraits() != null &&
                         p.getTraits().stream().anyMatch(t -> expectedLabel.equals(t.getTraitLabel()))
-            ));
+            );
             Player updatedPlayer = gameSession.getPlayers().stream()
                     .filter(p -> playerId.equals(p.getAuthorId()))
                     .findFirst().orElseThrow();
@@ -800,7 +978,7 @@ public class CollaborativeTextHelperTest {
         }
         if (!expectedOutcomeDisplayMessages.isEmpty()) {
             ArgumentCaptor<ActivePlayerSession> captor = ArgumentCaptor.forClass(ActivePlayerSession.class);
-            verify(activeSessionDAO).update(captor.capture());
+            verify(activeSessionDAO).updateActivePlayerSession(eq(gameSession.getGameCode()), captor.capture());
             List<String> actualDisplay = captor.getValue().getOutcomeDisplay();
             for (String expectedMsg : expectedOutcomeDisplayMessages) {
                 assertTrue(actualDisplay.contains(expectedMsg),
@@ -872,26 +1050,26 @@ public class CollaborativeTextHelperTest {
             String fileName,
             PlayerCoordinates playerCoordinates
     ) throws IOException {
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson(fileName);
+        GameSession gameSession = loadGame(fileName);
         gameSession.getGameBoard().setPlayerCoordinates(playerCoordinates);
         gameSession.setGameState(GameState.MAKE_OUTCOME_CHOICE_VOTING);
         String gameCode = gameSession.getGameCode();
 
         Story storyVotedOn = gameSession.getStoryAtCurrentPlayerCoordinates();
         storyVotedOn.setSelectedOptionId(selectedOptionId);
+        List<String> originalPlayerIds = new ArrayList<>(storyVotedOn.getPlayerIds());
+        List<String> originalPartnerIds = new ArrayList<>(storyVotedOn.getPartnerIds());
 
         Option selectedOption = storyVotedOn.getSelectedOption();
-        CollaborativeTextPhase makeOutcomePhase = gameSession.getCollaborativeTextPhases()
-                .computeIfAbsent(GameState.MAKE_OUTCOME_CHOICE_VOTING.name(), k -> new CollaborativeTextPhase());
         for (OutcomeFork fork : selectedOption.getOutcomeForks()) {
-            makeOutcomePhase.addSubmission(fork.getTextSubmission());
+            addSubmission(gameSession, GameState.MAKE_OUTCOME_CHOICE_VOTING, fork.getTextSubmission());
         }
 
         if (!votedSubmissionId.isEmpty()) {
-            makeOutcomePhase.addPlayerVote(new PlayerVote("", "", votedSubmissionId, 1));
+            addVote(gameSession, GameState.MAKE_OUTCOME_CHOICE_VOTING, new PlayerVote("", "", votedSubmissionId, 1));
         }
 
-        when(gameSessionDAO.getGame(gameCode)).thenReturn(gameSession);
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> gameSession);
 
         System.out.println("=== " + scenarioName + " ===");
 
@@ -900,21 +1078,21 @@ public class CollaborativeTextHelperTest {
         for (Map.Entry<String, List<String>> entry : expectedTraitLabelByPlayerId.entrySet()) {
             String playerId = entry.getKey();
             for (String label : entry.getValue()) {
-                verify(gameSessionDAO).updatePlayer(argThat(p ->
+                assertPlayerPersisted(p ->
                         playerId.equals(p.getAuthorId()) &&
                         p.getTraits() != null &&
                         p.getTraits().stream().anyMatch(t -> label.equals(t.getTraitLabel()))
-                ));
+                );
             }
         }
         for (Map.Entry<String, List<String>> entry : expectedTitleLabelByPlayerId.entrySet()) {
             String playerId = entry.getKey();
             for (String label : entry.getValue()) {
-                verify(gameSessionDAO).updatePlayer(argThat(p ->
+                assertPlayerPersisted(p ->
                         playerId.equals(p.getAuthorId()) &&
                             p.getTraits() != null &&
                             p.getTraits().stream().anyMatch(t -> label.equals(t.getTraitLabel()))
-                ));
+                );
                 Player updatedPlayer = gameSession.getPlayers().stream()
                         .filter(p -> playerId.equals(p.getAuthorId()))
                         .findFirst().orElseThrow();
@@ -924,7 +1102,7 @@ public class CollaborativeTextHelperTest {
         }
         if (!expectedOutcomeDisplayMessages.isEmpty()) {
             ArgumentCaptor<ActivePlayerSession> captor = ArgumentCaptor.forClass(ActivePlayerSession.class);
-            verify(activeSessionDAO).update(captor.capture());
+            verify(activeSessionDAO).updateActivePlayerSession(eq(gameSession.getGameCode()), captor.capture());
             List<String> actualDisplay = captor.getValue().getOutcomeDisplay();
             for (String expectedMsg : expectedOutcomeDisplayMessages) {
                 assertTrue(actualDisplay.contains(expectedMsg),
@@ -941,6 +1119,50 @@ public class CollaborativeTextHelperTest {
         verify(storyDAO).updateStory(argThat(story ->
                 story.getSelectedOption().getSelectedForkId().equals(votedSubmissionId)
         ));
+        assertEquals(originalPlayerIds, storyVotedOn.getPlayerIds(),
+                "Resolving repercussions should not change the story's playerIds");
+        assertEquals(originalPartnerIds, storyVotedOn.getPartnerIds(),
+                "Resolving repercussions should not change the story's partnerIds");
+    }
+
+    @Test
+    void testHandleMakeOutcomeChoiceVoting_ExistingBestiesStillShareRepercussions() throws IOException {
+        String joeId = "e8852f24-cdc8-465c-b244-56ce08029584";
+        String kirstenId = "ddfc6892-16dd-4e38-9252-27a3688ae038";
+
+        GameSession gameSession = loadGame("MAKE_CHOICE_VOTING_REPERCUSSIONS.json");
+        gameSession.getGameBoard().setPlayerCoordinates(new PlayerCoordinates(0, 0));
+        gameSession.setGameState(GameState.MAKE_OUTCOME_CHOICE_VOTING);
+        String gameCode = gameSession.getGameCode();
+
+        // Already besties, so no new relationship trait is added this time
+        String relationshipId = joeId.compareTo(kirstenId) < 0 ? joeId + kirstenId : kirstenId + joeId;
+        for (Player player : gameSession.getPlayers()) {
+            if (player.getAuthorId().equals(joeId)) {
+                player.getTraits().add(new Trait(relationshipId, "besties (Kirsten)", TraitType.RELATIONSHIP));
+            } else if (player.getAuthorId().equals(kirstenId)) {
+                player.getTraits().add(new Trait(relationshipId, "besties (Joe)", TraitType.RELATIONSHIP));
+            }
+        }
+
+        // Joe's story: team up with Kirsten, fork grants Bear Wrestler
+        Story storyVotedOn = gameSession.getStoryAtCurrentPlayerCoordinates();
+        storyVotedOn.setSelectedOptionId(kirstenId);
+        String votedSubmissionId = "6486b8c6-7b43-48c8-80c9-195492d73718";
+
+        for (OutcomeFork fork : storyVotedOn.getSelectedOption().getOutcomeForks()) {
+            addSubmission(gameSession, GameState.MAKE_OUTCOME_CHOICE_VOTING, fork.getTextSubmission());
+        }
+        addVote(gameSession, GameState.MAKE_OUTCOME_CHOICE_VOTING, new PlayerVote("", "", votedSubmissionId, 1));
+
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> gameSession);
+
+        collaborativeTextHelper.calculateWinningSubmission(gameCode);
+
+        assertPlayerPersisted(p ->
+                kirstenId.equals(p.getAuthorId())
+                        && p.getTraits().stream().anyMatch(t -> "Bear Wrestler".equals(t.getTraitLabel()))
+        );
     }
 
     static Stream<Arguments> provideOutcomeChoiceScenarios() {
@@ -974,10 +1196,42 @@ public class CollaborativeTextHelperTest {
                         "a80ef30c-e3fb-4a6c-99fc-bc9a39684b05",
                         Map.of(),
                         Map.of(),
-                        List.of("If we encounter \"Time Travelers B\" again, we must all rise to the challenge together."),
+                        List.of("If we encounter \"Time Travelers B\" again, all players at that location must rise to the challenge together."),
                         true,
                         "MAKE_CHOICE_VOTING_REPERCUSSIONS.json",
                         new PlayerCoordinates(3, 0)
+                ),
+                // Team-up options: selectedOptionId is another player's authorId
+                Arguments.of(
+                        "FUN PEOPLE (1,0) - option Team up with Joe - no repercussions → Subodh and Joe become partners",
+                        "e8852f24-cdc8-465c-b244-56ce08029584", // Joe
+                        "08f7c5a9-8c4e-484f-8995-0ee5b2a6c5aa",
+                        Map.of(
+                                "63ca67f3-d11d-4cc8-a667-6b68a1bb432b", List.of("partner (Joe)"),   // Subodh (story player)
+                                "e8852f24-cdc8-465c-b244-56ce08029584", List.of("partner (Subodh)") // Joe (teamed up)
+                        ),
+                        Map.of(),
+                        List.of("Your relationship with Joe levelled up!"),
+                        false,
+                        "MAKE_CHOICE_VOTING_REPERCUSSIONS.json",
+                        new PlayerCoordinates(1, 0)
+                ),
+                Arguments.of(
+                        "Bears (0,0) - option Team up with Kirsten - Bear Wrestler trait → Joe and Kirsten, who become partners",
+                        "ddfc6892-16dd-4e38-9252-27a3688ae038", // Kirsten
+                        "6486b8c6-7b43-48c8-80c9-195492d73718",
+                        Map.of(
+                                "e8852f24-cdc8-465c-b244-56ce08029584", List.of("Bear Wrestler", "partner (Kirsten)"), // Joe (story player)
+                                "ddfc6892-16dd-4e38-9252-27a3688ae038", List.of("Bear Wrestler", "partner (Joe)")      // Kirsten (teamed up)
+                        ),
+                        Map.of(),
+                        List.of(
+                                "You both gained the trait \"Bear Wrestler\"!",
+                                "Your relationship with Kirsten levelled up!"
+                        ),
+                        false,
+                        "MAKE_CHOICE_VOTING_REPERCUSSIONS.json",
+                        new PlayerCoordinates(0, 0)
                 ),
                 // Option "8ff69655" (Travel forward A) forks
                 Arguments.of(
@@ -1079,6 +1333,23 @@ public class CollaborativeTextHelperTest {
                         false,
                         "NAVIGATE_VOTING.json",
                         new PlayerCoordinates(2, 0)
+                ),
+                Arguments.of(
+                        "Sausage D (2, 0) - All Player effect spreads Title trait to all players at the Farmlands",
+                        "6",
+                        "b2d6d6cc-5b17-426c-a434-ee2040c32a8a",
+                        Map.of(
+                                "e6e4b325-d91a-430f-a122-dfcde7747b49", List.of("zombie pal"),
+                                "d0d63d8f-5f82-43ab-ac42-c7592c3a717a", List.of("zombie pal")
+                        ),
+                        Map.of(),
+                        List.of(
+                                "You gained the title \"zombie pal\"!",
+                                "All players at Farmlands gained the title \"zombie pal\"!"
+                        ),
+                        false,
+                        "MAKE_PARTNER_CHOICE_VOTING.json",
+                        new PlayerCoordinates(2, 0)
                 )
                 //        String scenarioName,
                 //        String selectedOptionId,
@@ -1089,6 +1360,52 @@ public class CollaborativeTextHelperTest {
                 //        boolean shouldUpdateStoryRepercussions,
                 //        String fileName,
                 //        PlayerCoordinates playerCoordinates
+        );
+    }
+
+    @Test
+    void testHandleMakeOutcomeChoiceVoting_RepeatTeamUpInEitherDirectionBecomesBesties() throws IOException {
+        String joeId = "e8852f24-cdc8-465c-b244-56ce08029584";
+        String subodhId = "63ca67f3-d11d-4cc8-a667-6b68a1bb432b";
+
+        GameSession gameSession = loadGame("MAKE_CHOICE_VOTING_REPERCUSSIONS.json");
+        gameSession.getGameBoard().setPlayerCoordinates(new PlayerCoordinates(1, 0));
+        gameSession.setGameState(GameState.MAKE_OUTCOME_CHOICE_VOTING);
+        String gameCode = gameSession.getGameCode();
+
+        // Seed the relationship as if Subodh had previously teamed up on Joe's story (reverse direction)
+        String relationshipId = subodhId.compareTo(joeId) < 0 ? subodhId + joeId : joeId + subodhId;
+        for (Player player : gameSession.getPlayers()) {
+            if (player.getAuthorId().equals(joeId)) {
+                player.getTraits().add(new Trait(relationshipId, "partner (Subodh)", TraitType.RELATIONSHIP));
+            } else if (player.getAuthorId().equals(subodhId)) {
+                player.getTraits().add(new Trait(relationshipId, "partner (Joe)", TraitType.RELATIONSHIP));
+            }
+        }
+
+        // Subodh's story: team up with Joe
+        Story storyVotedOn = gameSession.getStoryAtCurrentPlayerCoordinates();
+        storyVotedOn.setSelectedOptionId(joeId);
+        String votedSubmissionId = "08f7c5a9-8c4e-484f-8995-0ee5b2a6c5aa";
+
+        for (OutcomeFork fork : storyVotedOn.getSelectedOption().getOutcomeForks()) {
+            addSubmission(gameSession, GameState.MAKE_OUTCOME_CHOICE_VOTING, fork.getTextSubmission());
+        }
+        addVote(gameSession, GameState.MAKE_OUTCOME_CHOICE_VOTING, new PlayerVote("", "", votedSubmissionId, 1));
+
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> gameSession);
+
+        collaborativeTextHelper.calculateWinningSubmission(gameCode);
+
+        assertPlayerPersisted(p ->
+                subodhId.equals(p.getAuthorId())
+                        && p.getTraits().stream().anyMatch(t -> "besties (Joe)".equals(t.getTraitLabel())
+                                && relationshipId.equals(t.getTraitId()))
+        );
+        assertPlayerPersisted(p ->
+                joeId.equals(p.getAuthorId())
+                        && p.getTraits().stream().anyMatch(t -> "besties (Subodh)".equals(t.getTraitLabel())
+                                && relationshipId.equals(t.getTraitId()))
         );
     }
 
@@ -1112,20 +1429,13 @@ public class CollaborativeTextHelperTest {
             boolean locationVoting
     ) throws IOException {
         // Arrange - Load test data
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson(jsonFileName);
+        GameSession gameSession = loadGame(jsonFileName);
         gameSession.setGameState(gameState);
         String gameCode = gameSession.getGameCode();
 
         // Mock dependencies
-        when(gameSessionDAO.getGame(gameCode)).thenReturn(gameSession);
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> gameSession);
         when(featureFlagHelper.getFlagValue("locationVoting")).thenReturn(locationVoting);
-
-        // For HOW_DOES_THIS_RESOLVE, we need to mock the WHAT_CAN_WE_TRY phase
-        if (gameState == HOW_DOES_THIS_RESOLVE || gameState == HOW_DOES_THIS_RESOLVE_AGAIN) {
-            CollaborativeTextPhase whatCanWeTryPhase = gameSession.getCollaborativeTextPhases().get(GameState.WHAT_CAN_WE_TRY.name());
-            when(collaborativeTextDAO.getCollaborativeTextPhase(gameCode, GameState.WHAT_CAN_WE_TRY.name()))
-                    .thenReturn(whatCanWeTryPhase);
-        }
 
         System.out.println("=== " + scenarioName + " ===");
         System.out.println("Game State: " + gameState);
@@ -1203,6 +1513,38 @@ public class CollaborativeTextHelperTest {
                 }
             }
         }
+    }
+
+    @Test
+    void testGetOutcomeTypes_HowDoesThisResolve_TeamUpOptionsAreOtherPlayersAtStoryOwnersLocation() throws IOException {
+        GameSession gameSession = loadGame("HOW_DOES_THIS_RESOLVE_AGAIN_TRAITS.json");
+        gameSession.setGameState(HOW_DOES_THIS_RESOLVE);
+        String gameCode = gameSession.getGameCode();
+
+        String andyId = "80569dbf-52d4-4169-b51f-d2977d2e94b0";
+        // Andy (writer) is assigned Kirsten's story (Snailz); Subodh is elsewhere
+        for (Player player : gameSession.getPlayers()) {
+            player.setSelectedLocationId(player.getUserName().equals("Subodh") ? "other-location" : "shared-location");
+        }
+
+        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> gameSession);
+        when(featureFlagHelper.getFlagValue("locationVoting")).thenReturn(false);
+
+        List<OutcomeType> outcomeTypes = collaborativeTextHelper.getOutcomeTypes(gameCode, andyId);
+
+        assertEquals("0e60c788-3b6f-4b94-a1a7-9d395fdca8f8", outcomeTypes.getFirst().getId());
+        List<String> teamUpLabels = outcomeTypes.getFirst().getSubTypes().stream()
+                .map(OutcomeType::getLabel)
+                .filter(label -> label != null && label.startsWith("Team up with "))
+                .toList();
+
+        assertTrue(teamUpLabels.stream().anyMatch(l -> l.startsWith("Team up with Joe")), "Actual: " + teamUpLabels);
+        assertTrue(teamUpLabels.stream().anyMatch(l -> l.startsWith("Team up with Andy")),
+                "The writer can be teamed up with if they share the story owner's location. Actual: " + teamUpLabels);
+        assertTrue(teamUpLabels.stream().noneMatch(l -> l.startsWith("Team up with Kirsten")),
+                "The story owner should not be offered a team-up with themselves. Actual: " + teamUpLabels);
+        assertTrue(teamUpLabels.stream().noneMatch(l -> l.startsWith("Team up with Subodh")),
+                "Players at other locations should not be offered. Actual: " + teamUpLabels);
     }
 
     private void assertAllOutcomeTypesArePreCanned(List<OutcomeType> outcomeTypes, String playerName) {
@@ -1290,11 +1632,12 @@ public class CollaborativeTextHelperTest {
                         "HOW_DOES_THIS_RESOLVE_AGAIN_ROUND2.json",
                         WHAT_HAPPENS_HERE,
                         Map.of(
-                                "Andy", List.of("5006a27c-0709-4a09-b13d-aa75bbbf5e4d"), // encounter written by Goni?
-                                "Joe", List.of("76ac45b2-98e9-4918-ae69-9247abe74fca", "3111e23b-aaea-4ce2-965e-f31c6a02497e"), // Kirsten did not finish writing her encounters so Parker should get default ones
-                                "Byron", List.of(), // encounter written by Andy
-                                "Kirsten", List.of("5430f947-10e8-4c21-b551-4ba823cfdcca", "4a6cc022-58e0-4276-9302-9ce909a08d5e"),  // encounter written by Parker?
-                                "Subodh", List.of("8b3f0422-4b38-417f-88a5-56fb2e375d02", "8aa481ba-6a31-4b0b-943e-c76149b02606")  // encounter written by Parker?
+                                // WHAT_HAPPENS_HERE offset 1: each player gets labels written by the next player in join order
+                                "Andy", List.of("8b3f0422-4b38-417f-88a5-56fb2e375d02", "8aa481ba-6a31-4b0b-943e-c76149b02606"), // labels written by Joe
+                                "Joe", List.of("5006a27c-0709-4a09-b13d-aa75bbbf5e4d"), // labels written by Byron
+                                "Byron", List.of("76ac45b2-98e9-4918-ae69-9247abe74fca", "3111e23b-aaea-4ce2-965e-f31c6a02497e"), // labels written by Kirsten
+                                "Kirsten", List.of(), // labels written by Subodh
+                                "Subodh", List.of("5430f947-10e8-4c21-b551-4ba823cfdcca", "4a6cc022-58e0-4276-9302-9ce909a08d5e")  // labels written by Andy
                         ),
                         Map.of(),
                         false
@@ -1304,18 +1647,19 @@ public class CollaborativeTextHelperTest {
                         "WHAT_HAPPENS_HERE_LOCATION_VOTING.json",
                         WHAT_HAPPENS_HERE,
                         Map.of(
-                                "Andy", List.of("2a033cf6-af28-4d45-b925-edfc86c79866"), // location selected by Joe
-                                "Joe", List.of("247bf271-2656-4e1d-bf8d-7b59dc69cff7"),  // location selected by Byron
-                                "Byron", List.of("d33cf081-da9d-4c84-ac04-9cf15f8f4e4e"), // location selected by Kirsten
-                                "Kirsten", List.of("247bf271-2656-4e1d-bf8d-7b59dc69cff7"), // location selected by Parker
-                                "Parker", List.of("d33cf081-da9d-4c84-ac04-9cf15f8f4e4e") // location selected by Andy
+                                // WHAT_HAPPENS_HERE offset 1: each player writes for the next player's location
+                                "Andy", List.of("d33cf081-da9d-4c84-ac04-9cf15f8f4e4e"),    // location selected by Joe
+                                "Joe", List.of("2a033cf6-af28-4d45-b925-edfc86c79866"),     // location selected by Byron
+                                "Byron", List.of("247bf271-2656-4e1d-bf8d-7b59dc69cff7"),   // location selected by Kirsten
+                                "Kirsten", List.of("d33cf081-da9d-4c84-ac04-9cf15f8f4e4e"), // location selected by Parker
+                                "Parker", List.of("247bf271-2656-4e1d-bf8d-7b59dc69cff7")   // location selected by Andy
                         ),
                         Map.of(
-                                "Andy", List.of("Grompkin a Magic Guy D", "Holy Water in a Stein D", "Smoll Mon D"),
-                                "Joe", List.of("My Mom C", "Pearls for sale C", "Schmo, Your Old Bestie B", "Steely Dan A"),
-                                "Byron", List.of("Rimplestillstkon C", "Small Fry McMann E"),
-                                "Kirsten", List.of("Danny Steve A", "Pigs for sale C", "Sauce Boss A"),
-                                "Parker", List.of("Goats E", "Polyps R")
+                                "Andy", List.of("Rimplestillstkon C", "Small Fry McMann E"),
+                                "Joe", List.of("Grompkin a Magic Guy D", "Holy Water in a Stein D", "Smoll Mon D"),
+                                "Byron", List.of("My Mom C", "Pearls for sale C", "Schmo, Your Old Bestie B", "Steely Dan A"),
+                                "Kirsten", List.of("Goats E", "Polyps R"),
+                                "Parker", List.of("Danny Steve A", "Pigs for sale C", "Sauce Boss A")
                         ),
                         true
                 ),
@@ -1389,5 +1733,28 @@ public class CollaborativeTextHelperTest {
 //                        false
 //                )
         );
+    }
+
+    // Phase handlers persist the players they change in one gameSessionDAO.updatePlayers call; these
+    // collect every player passed to it (across calls) for assertions.
+    @SuppressWarnings("unchecked")
+    private List<Player> persistedPlayers() {
+        ArgumentCaptor<Collection<Player>> captor = ArgumentCaptor.forClass(Collection.class);
+        verify(gameSessionDAO, atLeast(0)).updatePlayers(anyString(), captor.capture());
+        return captor.getAllValues().stream().flatMap(Collection::stream).toList();
+    }
+
+    // New stories are written in one storyDAO.createStories call, never one createStory at a time
+    @SuppressWarnings("unchecked")
+    private List<Story> createdStories() {
+        ArgumentCaptor<List<Story>> captor = ArgumentCaptor.forClass(List.class);
+        verify(storyDAO, times(1)).createStories(anyString(), captor.capture(), anyInt());
+        verify(storyDAO, never()).createStory(any());
+        return captor.getValue();
+    }
+
+    private void assertPlayerPersisted(ArgumentMatcher<Player> matcher) {
+        assertTrue(persistedPlayers().stream().anyMatch(matcher::matches),
+                "Expected a player matching the assertion to be persisted via updatePlayers");
     }
 }

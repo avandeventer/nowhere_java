@@ -1,7 +1,9 @@
 package client.nowhere.helper;
 
 import java.util.*;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import client.nowhere.dao.*;
 import client.nowhere.exception.GameStateException;
@@ -29,9 +31,10 @@ public class CollaborativeTextHelper {
     private final OutcomeTypeHelper outcomeTypeHelper;
     private final ActiveSessionDAO activeSessionDAO;
     private final EndingDAO endingDAO;
+    private final GameReadHelper gameReadHelper;
 
     @Autowired
-    public CollaborativeTextHelper(GameSessionDAO gameSessionDAO, CollaborativeTextDAO collaborativeTextDAO, AdventureMapDAO adventureMapDAO, AdventureMapHelper adventureMapHelper, StoryDAO storyDAO, FeatureFlagHelper featureFlagHelper, OutcomeTypeHelper outcomeTypeHelper, ActiveSessionDAO activeSessionDAO, EndingDAO endingDAO) {
+    public CollaborativeTextHelper(GameSessionDAO gameSessionDAO, CollaborativeTextDAO collaborativeTextDAO, AdventureMapDAO adventureMapDAO, AdventureMapHelper adventureMapHelper, StoryDAO storyDAO, FeatureFlagHelper featureFlagHelper, OutcomeTypeHelper outcomeTypeHelper, ActiveSessionDAO activeSessionDAO, EndingDAO endingDAO, GameReadHelper gameReadHelper) {
         this.gameSessionDAO = gameSessionDAO;
         this.collaborativeTextDAO = collaborativeTextDAO;
         this.adventureMapDAO = adventureMapDAO;
@@ -41,6 +44,7 @@ public class CollaborativeTextHelper {
         this.outcomeTypeHelper = outcomeTypeHelper;
         this.activeSessionDAO = activeSessionDAO;
         this.endingDAO = endingDAO;
+        this.gameReadHelper = gameReadHelper;
     }
 
     // ===== PUBLIC API METHODS =====
@@ -63,42 +67,72 @@ public class CollaborativeTextHelper {
             throw new ValidationException("Added text cannot be null or empty");
         }
 
-        GameSession gameSession = getGameSession(gameCode);
+        GameSession gameSession = gameSessionDAO.getGame(gameCode);
         GameState phaseIdState = gameSession.getGameState().getPhaseId();
         if (phaseIdState == null) {
             throw new ValidationException("Current game state does not support collaborative text: " + gameSession.getGameState());
         }
-        String phaseId = phaseIdState.name();
+        String phasePath = PhasePaths.phasePath(gameSession, phaseIdState);
 
-        TextSubmission newSubmission;
-        if (textAddition.getSubmissionId() != null && !textAddition.getSubmissionId().trim().isEmpty()) {
-            newSubmission = createBranchedSubmission(gameSession, textAddition, phaseId);
-        } else {
-            newSubmission = createNewSubmission(textAddition, gameSession);
+        boolean isBranch = textAddition.getSubmissionId() != null && !textAddition.getSubmissionId().trim().isEmpty();
+        TextSubmission newSubmission = isBranch
+                ? createBranchedSubmission(textAddition, phasePath)
+                : createNewSubmission(textAddition, gameSession);
+
+        collaborativeTextDAO.createSubmission(phasePath, newSubmission);
+        if (!isBranch) {
+            // The player client reads this to know the player already submitted (e.g. after a reload)
+            activeSessionDAO.markSubmitted(gameCode,
+                    ActiveGameStateSession.submissionKey(phaseIdState, gameSession.getRoundNumber()),
+                    textAddition.getAuthorId());
         }
 
-        return collaborativeTextDAO.addSubmissionAtomically(gameCode, phaseId, newSubmission);
+        // The player client ignores this response (it follows submissions through Firestore); the
+        // integration harness reads the new submission's id from it. Nothing is re-read.
+        CollaborativeTextPhase response = new CollaborativeTextPhase();
+        response.setPhaseId(phaseIdState.name());
+        response.setSubmissions(List.of(newSubmission));
+        return response;
     }
 
     public CollaborativeTextPhase getCollaborativeTextPhase(String gameCode) {
-        GameSession gameSession = getGameSession(gameCode);
+        GameSession gameSession = gameSessionDAO.getGame(gameCode);
         GameState phaseIdState = gameSession.getGameState().getPhaseId();
         if (phaseIdState == null) {
             throw new ValidationException("Current game state does not support collaborative text: " + gameSession.getGameState());
         }
-        String phaseId = phaseIdState.name();
 
-        // Get phase from DAO
-        CollaborativeTextPhase phase = collaborativeTextDAO.getCollaborativeTextPhase(gameCode, phaseId);
-        if (phase == null) {
-            throw new ValidationException("Collaborative text phase not found. Please submit text first.");
-        }
+        // Empty (not an error) when nobody has submitted yet - the player client calls this on load.
+        return loadPhase(gameSession, phaseIdState);
+    }
 
-        return phase;
+    /**
+     * Loads a phase's submissions plus the votes for the current vote (see PhasePaths).
+     * Never null: a phase nobody has written to yet comes back empty.
+     */
+    public CollaborativeTextPhase loadPhase(GameSession gameSession, GameState phaseId) {
+        return collaborativeTextDAO.loadPhase(
+                PhasePaths.phasePath(gameSession, phaseId),
+                phaseId.name(),
+                PhasePaths.voteScope(gameSession));
+    }
+
+    private List<TextSubmission> getPhaseSubmissions(GameSession gameSession, GameState phaseId) {
+        return collaborativeTextDAO.getSubmissions(PhasePaths.phasePath(gameSession, phaseId));
+    }
+
+    private Map<String, List<PlayerVote>> getPhaseVotes(GameSession gameSession, GameState phaseId) {
+        return collaborativeTextDAO.getVotes(
+                PhasePaths.phasePath(gameSession, phaseId),
+                PhasePaths.voteScope(gameSession));
+    }
+
+    private void putPhaseSubmissions(GameSession gameSession, GameState phaseId, List<TextSubmission> submissions) {
+        collaborativeTextDAO.putSubmissions(PhasePaths.phasePath(gameSession, phaseId), submissions);
     }
 
     public List<TextSubmission> calculateWinningSubmission(String gameCode) {
-        GameSession gameSession = gameSessionDAO.getGame(gameCode);
+        GameSession gameSession = gameReadHelper.getFullGame(gameCode);
         return calculateWinningSubmission(gameSession);
     }
 
@@ -108,14 +142,9 @@ public class CollaborativeTextHelper {
         if (phaseIdState == null) {
             throw new ValidationException("Current game state does not support collaborative text: " + gameSession.getGameState());
         }
-        String phaseId = phaseIdState.name();
 
-        CollaborativeTextPhase phase = gameSession.getCollaborativeTextPhase(phaseId);
-        if (phase == null) {
-            throw new ValidationException("Collaborative text phase not found for game state: " + gameSession.getGameState());
-        }
-
-        return getWinningSubmissions(phaseIdState, phase, gameSession);
+        CollaborativeTextPhase phase = loadPhase(gameSession, phaseIdState);
+        return getWinningSubmissions(phaseIdState, phase, gameSession, () -> gameReadHelper.getCurrentEncounterStory(gameSession));
     }
 
     public List<TextSubmission> calculateWinningSubmission(GameSession gameSession) {
@@ -123,14 +152,9 @@ public class CollaborativeTextHelper {
         if (phaseIdState == null) {
             throw new ValidationException("Current game state does not support collaborative text: " + gameSession.getGameState());
         }
-        String phaseId = phaseIdState.name();
 
-        CollaborativeTextPhase phase = gameSession.getCollaborativeTextPhase(phaseId);
-        if (phase == null) {
-            throw new ValidationException("Collaborative text phase not found for game state: " + gameSession.getGameState());
-        }
-
-        List<TextSubmission> winningSubmissions = getWinningSubmissions(phaseIdState, phase, gameSession);
+        CollaborativeTextPhase phase = loadPhase(gameSession, phaseIdState);
+        List<TextSubmission> winningSubmissions = getWinningSubmissions(phaseIdState, phase, gameSession, gameSession::getStoryAtCurrentPlayerCoordinates);
 
         // Store the winning submissions in GameSessionDisplay
         if (!winningSubmissions.isEmpty()) {
@@ -140,10 +164,11 @@ public class CollaborativeTextHelper {
         return winningSubmissions;
     }
 
-    private List<TextSubmission> getWinningSubmissions(GameState phaseId, CollaborativeTextPhase phase, GameSession gameSession) {
+    // currentStory is only read for MAKE_OUTCOME_CHOICE_VOTING, whose candidates are the current story's forks
+    private List<TextSubmission> getWinningSubmissions(GameState phaseId, CollaborativeTextPhase phase, GameSession gameSession, Supplier<Story> currentStory) {
         switch (phaseId) {
             case GameState.MAKE_CHOICE_VOTING, MAKE_OUTCOME_CHOICE_VOTING, GameState.LOCATION_OPTION_MAKE_CHOICE_VOTING, GameState.MAKE_PARTNER_CHOICE_VOTING, ACCEPT_PARTNER_CHOICE_VOTING -> {
-                return calculateWinnersFromVotes(phase, gameSession.getGameState(), gameSession);
+                return calculateWinnersFromVotes(phase, gameSession.getGameState(), currentStory);
             }
             case GameState.HOW_DOES_THIS_RESOLVE, HOW_DOES_THIS_RESOLVE_AGAIN -> {
                 return phase.getSubmissionsWithoutParentSubmissions();
@@ -159,21 +184,50 @@ public class CollaborativeTextHelper {
     }
 
     public List<TextSubmission> getAvailableSubmissionsForPlayer(String gameCode, String playerId, int requestedCount, String outcomeTypeId, boolean showNewSubmissions) {
-        GameSession gameSession = getGameSession(gameCode);
+        GameSession gameSession = gameSessionDAO.getGame(gameCode);
         GameState phaseIdState = gameSession.getGameState().getPhaseId();
         if (phaseIdState == null) {
             throw new ValidationException("Current game state does not support collaborative text: " + gameSession.getGameState());
         }
 
-        String phaseId = phaseIdState.name();
+        String phasePath = PhasePaths.phasePath(gameSession, phaseIdState);
 
-        List<String> excludeOutcomeTypeIds = gameSession.getStories().stream()
-                .filter(story -> playerId.equals(story.getPlayerId()))
-                .map(Story::getStoryId)
-                .collect(Collectors.toList());
+        // Submissions about the player's own stories aren't shown to them; only the ids are needed
+        List<String> excludeOutcomeTypeIds = new ArrayList<>(storyDAO.getStoryIdsForPlayer(
+                gameCode, playerId, gameSession.getRoundNumber() == null ? 0 : gameSession.getRoundNumber()));
         excludeOutcomeTypeIds.add(playerId);
 
-        return collaborativeTextDAO.getAvailableSubmissionsForPlayerAtomically(gameCode, phaseId, playerId, requestedCount, excludeOutcomeTypeIds, showNewSubmissions);
+        CollaborativeTextPhase phase = collaborativeTextDAO.loadPhaseWithViews(phasePath, phaseIdState.name());
+        if (phase.getSubmissions().isEmpty()) {
+            return new ArrayList<>();
+        }
+
+        // Clear all existing views for this player before recording new ones
+        if (!showNewSubmissions) {
+            phase.clearViewsForPlayer(playerId);
+        }
+
+        List<TextSubmission> availableSubmissions = phase.getAvailableSubmissionsForPlayer(playerId, excludeOutcomeTypeIds).stream()
+                .sorted(Comparator
+                        .comparingInt((TextSubmission s) ->
+                                phase.getSubmissionViews().getOrDefault(s.getSubmissionId(), new ArrayList<>()).size())
+                        .thenComparing(TextSubmission::getCreatedAt, Comparator.nullsLast(Comparator.reverseOrder())))
+                .limit(requestedCount)
+                .toList();
+
+        for (TextSubmission submission : availableSubmissions) {
+            phase.recordSubmissionView(submission.getSubmissionId(), playerId);
+        }
+
+        // Only this player's views doc is written, so players never contend with each other here.
+        // The 2-viewer limit is soft: two players asking at the same instant can both get a submission.
+        List<String> playerViews = phase.getSubmissionViews().entrySet().stream()
+                .filter(entry -> entry.getValue().contains(playerId))
+                .map(Map.Entry::getKey)
+                .toList();
+        collaborativeTextDAO.putViews(phasePath, playerId, playerViews);
+
+        return availableSubmissions;
     }
 
 
@@ -236,15 +290,9 @@ public class CollaborativeTextHelper {
      * Creates a new submission that branches from an existing parent submission
      * The new submission contains the parent's current text plus the new addition
      */
-    private TextSubmission createBranchedSubmission(GameSession gameSession, TextAddition textAddition, String phaseId) {
-        // Get the current phase to find the parent submission
-        CollaborativeTextPhase currentPhase = collaborativeTextDAO.getCollaborativeTextPhase(gameSession.getGameCode(), phaseId);
-        if (currentPhase == null) {
-            throw new ValidationException("Collaborative text phase not found. Cannot branch from non-existent phase.");
-        }
-
-        // Find the parent submission and validate it exists
-        TextSubmission parentSubmission = currentPhase.getSubmissionById(textAddition.getSubmissionId());
+    private TextSubmission createBranchedSubmission(TextAddition textAddition, String phasePath) {
+        // Point read of just the parent submission
+        TextSubmission parentSubmission = collaborativeTextDAO.getSubmission(phasePath, textAddition.getSubmissionId());
         if (parentSubmission == null) {
             throw new ValidationException("Parent submission not found: " + textAddition.getSubmissionId());
         }
@@ -283,8 +331,9 @@ public class CollaborativeTextHelper {
 
     // ===== GENERALIZED VALIDATION METHODS =====
 
+    // The game with every story and its map, for code that uses them (see GameReadHelper)
     private GameSession getGameSession(String gameCode) {
-        GameSession gameSession = gameSessionDAO.getGame(gameCode);
+        GameSession gameSession = gameReadHelper.getFullGame(gameCode);
         if (gameSession == null) {
             throw new ValidationException("Game session not found: " + gameCode);
         }
@@ -302,7 +351,7 @@ public class CollaborativeTextHelper {
      * @return The assigned outcome type, or null if not applicable for the current phase
      */
     public OutcomeType getOutcomeTypeForPlayer(String gameCode, String playerId) {
-        GameSession gameSession = getGameSession(gameCode);
+        GameSession gameSession = gameSessionDAO.getGame(gameCode);
         GameState currentState = gameSession.getGameState();
         GameState phaseIdState = currentState.getPhaseId();
 
@@ -325,7 +374,7 @@ public class CollaborativeTextHelper {
      */
     private OutcomeType assignOptionTextToPlayer(GameSession gameSession, String playerId) {
         // Get the story at current encounter
-        Story story = gameSession.getStoryAtCurrentPlayerCoordinates();
+        Story story = gameReadHelper.getCurrentEncounterStory(gameSession);
         if (story == null) {
             throw new ValidationException("Story not found at player coordinates");
         }
@@ -488,10 +537,10 @@ public class CollaborativeTextHelper {
         }
     }
 
-    private List<TextSubmission> calculateWinnersFromVotes(CollaborativeTextPhase phase, GameState gameState, GameSession gameSession) {
+    private List<TextSubmission> calculateWinnersFromVotes(CollaborativeTextPhase phase, GameState gameState, Supplier<Story> currentStory) {
         List<TextSubmission> submissions = phase.getSubmissions();
         if (gameState.getPhaseId() == GameState.MAKE_OUTCOME_CHOICE_VOTING) {
-            Story story = gameSession.getStoryAtCurrentPlayerCoordinates();
+            Story story = currentStory.get();
             submissions = story.getSelectedOption().getOutcomeForks().stream().map(OutcomeFork::getTextSubmission).toList();
         }
         for (TextSubmission submission : submissions) {
@@ -727,15 +776,19 @@ public class CollaborativeTextHelper {
             }
         }
 
-        List<Repercussion> repercussions = winningSubmission.getAdditions().stream().filter(addition ->
+        List<Repercussion> repercussions = new ArrayList<>(winningSubmission.getAdditions().stream().filter(addition ->
                         addition.getRepercussion() != null && !addition.getRepercussion().getRepercussionType().isEmpty())
-                .map(TextAddition::getRepercussion).toList();
+                .map(TextAddition::getRepercussion).toList());
 
         if (story != null) {
+            if (story.getRepercussions() != null && !story.getRepercussions().isEmpty()) {
+                repercussions.addAll(story.getRepercussions().stream().filter(Objects::nonNull).toList());
+            }
+
             OutcomeFork outcomeFork = story.getSelectedOption().getSelectedOutcomeFork();
             if (outcomeFork != null) {
                 story.getSelectedOption().getSelectedOutcomeFork().setRepercussions(repercussions);
-                if (!repercussions.isEmpty()) {
+                if (!repercussions.isEmpty() || getTeamedUpPlayer(gameSession, story).isPresent()) {
                     handleRepercussions(gameSession, story, repercussions);
                 }
                 storyDAO.updateStory(story);
@@ -743,20 +796,30 @@ public class CollaborativeTextHelper {
         }
     }
 
+    private Optional<Player> getTeamedUpPlayer(GameSession gameSession, Story story) {
+        return gameSession.getPlayers().stream()
+                .filter(p -> p.getAuthorId().equals(story.getSelectedOptionId()))
+                .findFirst();
+    }
+
     private void handleRepercussions(GameSession gameSession, Story story, List<Repercussion> repercussions) {
-        // Resolve which players are at this story vs all players
-        List<String> storyPlayerIds = (story.getPlayerIds() != null)
-                ? story.getPlayerIds() : List.of();
-        List<String> partnerPlayerIds = (story.getPartnerIds() != null)
-                ? story.getPartnerIds() : List.of();
-        storyPlayerIds.addAll(partnerPlayerIds);
+        List<String> outcomeDisplay = new ArrayList<>();
+        Set<String> updatedPlayerIds = new HashSet<>(
+                handlePartnerRelationship(gameSession, story, outcomeDisplay)
+        );
+
+        // Resolve which players are at this story vs all players. Copied so the story's own
+        // playerIds/partnerIds aren't mutated and persisted by storyDAO.updateStory.
+        List<String> storyPlayerIds = new ArrayList<>(story.getPlayerIds());
+        storyPlayerIds.addAll(story.getPartnerIds());
+        getTeamedUpPlayer(gameSession, story).ifPresent(p -> storyPlayerIds.add(p.getAuthorId()));
+
         List<Player> allPlayers = gameSession.getPlayers();
         List<Player> storyPlayers = allPlayers.stream()
                 .filter(p -> storyPlayerIds.contains(p.getAuthorId()))
                 .toList();
 
         AdventureMap adventureMap = gameSession.getAdventureMap();
-        List<String> outcomeDisplay = new ArrayList<>();
 
         List<Trait> newTraits = new ArrayList<>(repercussions.stream()
                 .filter(a -> (
@@ -772,8 +835,6 @@ public class CollaborativeTextHelper {
                     a -> RepercussionType.COMPANION.getName().equals(a.getRepercussionType()))) {
             newTraits.add(new Trait(story.getEncounterLabel().getEncounterLabel(), TraitType.COMPANION));
         }
-
-        Set<String> updatedPlayerIds = new HashSet<>();
 
         if (!newTraits.isEmpty()) {
             updatedPlayerIds.addAll(
@@ -798,21 +859,57 @@ public class CollaborativeTextHelper {
             outcomeDisplay.add(encounterLabel + "\" may return again next round.");
         }
 
-        // Persist affected players
-        for (Player player : allPlayers) {
-            if (updatedPlayerIds.contains(player.getAuthorId())) {
-                player.setGameCode(gameSession.getGameCode());
-                gameSessionDAO.updatePlayer(player);
-            }
-        }
+        // Persist affected players, in one write
+        gameSessionDAO.updatePlayers(gameSession.getGameCode(), allPlayers.stream()
+                .filter(player -> updatedPlayerIds.contains(player.getAuthorId()))
+                .toList());
 
         // Persist outcomeDisplay on the active player session
         if (!outcomeDisplay.isEmpty()) {
             ActivePlayerSession activePlayerSession = gameSession.getActivePlayerSession();
             activePlayerSession.setGameCode(gameSession.getGameCode());
             activePlayerSession.setOutcomeDisplay(outcomeDisplay);
-            activeSessionDAO.update(activePlayerSession);
+            activeSessionDAO.updateActivePlayerSession(gameSession.getGameCode(), activePlayerSession);
         }
+    }
+
+    private @NonNull Set<String> handlePartnerRelationship(GameSession gameSession, Story story, List<String> outcomeDisplay) {
+        Optional<Player> player = gameSession.getPlayers().stream()
+                .filter(p -> p.getAuthorId().equals(story.getPlayerId()))
+                .findFirst();
+        if (player.isEmpty()) {
+            return Set.of();
+        }
+
+        Optional<Player> partneredPlayer = getTeamedUpPlayer(gameSession, story);
+        if (partneredPlayer.isEmpty()) {
+            return Set.of();
+        }
+
+        return handleNewRelationshipTraits(partneredPlayer.get(), player.get(), outcomeDisplay);
+    }
+
+    private @NonNull Set<String> handleNewRelationshipTraits(Player teamedUpPlayer, Player storyPlayer, List<String> outcomeDisplay) {
+        // Sorted so the pair shares one id regardless of whose story it is
+        String partnerId = Stream.of(teamedUpPlayer.getAuthorId(), storyPlayer.getAuthorId())
+                .sorted()
+                .collect(Collectors.joining());
+
+        String relationshipLabel = "partner ";
+        if (storyPlayer.getTraits() != null
+                && storyPlayer.getTraits().stream().anyMatch(t -> partnerId.equals(t.getTraitId()))) {
+            relationshipLabel = "besties ";
+        }
+
+        Set<String> updatedPlayerIds = new HashSet<>();
+        updatedPlayerIds.addAll(
+                applyTraitToPlayers(new Trait(partnerId, relationshipLabel + "(" + storyPlayer.getUserName() + ")",  TraitType.RELATIONSHIP), List.of(teamedUpPlayer))
+        );
+        updatedPlayerIds.addAll(
+                applyTraitToPlayers(new Trait(partnerId, relationshipLabel + "(" + teamedUpPlayer.getUserName() + ")",  TraitType.RELATIONSHIP), List.of(storyPlayer))
+        );
+        outcomeDisplay.add("Your relationship with " + teamedUpPlayer.getDisplayName() + " levelled up!");
+        return updatedPlayerIds;
     }
 
     private Set<String> handleSpread(List<Trait> newTraits, Story story, List<String> outcomeDisplay, List<Player> allPlayers, List<String> storyPlayerIds, int roundNumber) {
@@ -826,21 +923,27 @@ public class CollaborativeTextHelper {
             if (roundNumber > 1) {
                 outcomeDisplay.add("All of us feel the impact of this");
             } else {
-                outcomeDisplay.add("If we encounter \"" + encounterLabel + "\" again, we must all rise to the challenge together.");
+                outcomeDisplay.add("If we encounter \"" + encounterLabel + "\" again, all players at that location must rise to the challenge together.");
             }
             if (story.getRepercussions() == null) {
                 story.setRepercussions(new ArrayList<>());
             }
             List<Repercussion> repercussions = story.getSelectedOption().getSelectedOutcomeFork().getRepercussions();
-            story.setRepercussions(repercussions);
+            story.getRepercussions().addAll(repercussions);
         } else {
             List<Player> nonStoryPlayers = allPlayers.stream()
                     .filter(p -> !storyPlayerIds.contains(p.getAuthorId()))
                     .toList();
+            List<Player> impactedPlayers = getPlayersAtStoryLocation(nonStoryPlayers, story);
             for (Trait trait : newTraits) {
-                updatedPlayerIds.addAll(applyTraitToPlayers(trait, nonStoryPlayers));
+                updatedPlayerIds.addAll(applyTraitToPlayers(trait, impactedPlayers));
+                String locationLabel = "";
+                if (story.getLocation() != null && story.getLocation().getId() != null && !story.getLocation().getId().isEmpty()) {
+                    locationLabel = " at " + story.getLocation().getLabel();
+                }
+
                 String typeWord = getTypeWord(trait);
-                outcomeDisplay.add("All players gained the " + typeWord + " \"" + trait.getTraitLabel() + "\"!");
+                outcomeDisplay.add("All players" + locationLabel + " gained the " + typeWord + " \"" + trait.getTraitLabel() + "\"!");
             }
         }
         return updatedPlayerIds;
@@ -898,7 +1001,7 @@ public class CollaborativeTextHelper {
                 return;
             }
 
-            GameSession gameSession = getGameSession(gameCode);
+            GameSession gameSession = gameReadHelper.getGameWithMap(gameCode);
             AdventureMap adventureMap = gameSession.getAdventureMap();
             if (adventureMap == null) {
                 adventureMap = new AdventureMap();
@@ -943,22 +1046,23 @@ public class CollaborativeTextHelper {
      */
     public void initializeLocationVoting(String gameCode) {
         try {
-            GameSession gameSession = getGameSession(gameCode);
+            GameSession gameSession = gameReadHelper.getGameWithMap(gameCode);
             AdventureMap adventureMap = gameSession.getAdventureMap();
             if (adventureMap == null || adventureMap.getLocations() == null || adventureMap.getLocations().isEmpty()) {
                 return;
             }
 
-            String phaseId = GameState.LOCATION_VOTING.name();
-            CollaborativeTextPhase phase = gameSession.getCollaborativeTextPhases().get(phaseId);
+            // Each round has its own LOCATION_VOTING phase (PhasePaths). Round 1 picks a pool covering
+            // rounds 1 and 2 and votes on its first half; round 2 copies the second half into its own phase.
+            List<TextSubmission> existingSubmissions = getPhaseSubmissions(gameSession, LOCATION_VOTING);
             List<Location> selectedLocations = new ArrayList<>();
             boolean isRoundZero = gameSession.getRoundNumber() == 0;
-            if (gameSession.getRoundNumber() == 1) {
-                collaborativeTextDAO.clearPhase(gameCode, GameState.LOCATION_VOTING.name(), true);
-                phase.resetAll();
+
+            if (existingSubmissions.isEmpty() && gameSession.getRoundNumber() >= 2) {
+                existingSubmissions = copySecondHalfOfRoundOneLocations(gameSession);
             }
 
-            if (phase == null || phase.getSubmissions().isEmpty()) {
+            if (existingSubmissions.isEmpty()) {
                 List<Player> players = gameSession.getPlayers();
                 int playerCount = players != null ? players.size() : 0;
                 if (playerCount == 0) return;
@@ -969,6 +1073,7 @@ public class CollaborativeTextHelper {
                 Collections.shuffle(candidateLocations);
                 selectedLocations = candidateLocations.subList(0, Math.min(playerCount, candidateLocations.size()));
 
+                List<TextSubmission> locationSubmissions = new ArrayList<>();
                 for (Location location : selectedLocations) {
                     TextSubmission submission = new TextSubmission();
                     submission.setSubmissionId(location.getId());
@@ -977,10 +1082,11 @@ public class CollaborativeTextHelper {
                     submission.setOutcomeType(location.getIconDirectory());
                     submission.setCreatedAt(Timestamp.now());
                     submission.setLastModified(Timestamp.now());
-                    collaborativeTextDAO.addSubmissionAtomically(gameCode, phaseId, submission);
+                    locationSubmissions.add(submission);
                 }
+                putPhaseSubmissions(gameSession, LOCATION_VOTING, locationSubmissions);
             } else {
-                Set<String> existingIds = phase.getSubmissions().stream()
+                Set<String> existingIds = existingSubmissions.stream()
                         .map(TextSubmission::getSubmissionId)
                         .collect(Collectors.toSet());
                 selectedLocations = adventureMap.getLocations().stream()
@@ -988,32 +1094,42 @@ public class CollaborativeTextHelper {
                         .collect(Collectors.toList());
             }
 
-            initializeLocationOptionMakeChoiceVoting(gameCode, gameSession, selectedLocations);
+            initializeLocationOptionMakeChoiceVoting(gameSession, selectedLocations);
         } catch (Exception e) {
             System.err.println("Failed to initialize LOCATION_VOTING phase: " + e.getMessage());
             e.printStackTrace();
         }
     }
 
-    private void initializeLocationOptionMakeChoiceVoting(String gameCode, GameSession gameSession, List<Location> selectedLocations) {
-        String locationOptionPhaseId = GameState.LOCATION_OPTION_MAKE_CHOICE_VOTING.name();
-        CollaborativeTextPhase optionPhase = gameSession.getCollaborativeTextPhase(locationOptionPhaseId);
-        Set<String> existingOptionIds = (optionPhase != null && optionPhase.getSubmissions() != null)
-                ? optionPhase.getSubmissions().stream().map(TextSubmission::getSubmissionId).collect(Collectors.toSet())
-                : Collections.emptySet();
+    /**
+     * Writes the second half of round 1's location pool (by insertOrder) into this round's
+     * LOCATION_VOTING phase. Empty if round 1 had no pool, so the caller picks a fresh one.
+     */
+    private List<TextSubmission> copySecondHalfOfRoundOneLocations(GameSession gameSession) {
+        List<TextSubmission> roundOnePool = collaborativeTextDAO.getSubmissions(
+                PhasePaths.phasePath(gameSession, LOCATION_VOTING, 1));
+        List<TextSubmission> secondHalf = new ArrayList<>(
+                roundOnePool.subList((roundOnePool.size() + 1) / 2, roundOnePool.size()));
+        putPhaseSubmissions(gameSession, LOCATION_VOTING, secondHalf);
+        return secondHalf;
+    }
+
+    private void initializeLocationOptionMakeChoiceVoting(GameSession gameSession, List<Location> selectedLocations) {
+        // Option IDs are the document IDs, so re-writing an option that already exists just overwrites it.
+        List<TextSubmission> optionSubmissions = new ArrayList<>();
         for (Location location : selectedLocations) {
             if (location.getOptions() == null) continue;
             for (Option option : location.getOptions()) {
-                if (existingOptionIds.contains(option.getOptionId())) continue;
                 TextSubmission submission = new TextSubmission();
                 submission.setSubmissionId(option.getOptionId());
                 submission.setCurrentText(option.getOptionText());
                 submission.setOutcomeType(location.getId());
                 submission.setCreatedAt(Timestamp.now());
                 submission.setLastModified(Timestamp.now());
-                collaborativeTextDAO.addSubmissionAtomically(gameCode, locationOptionPhaseId, submission);
+                optionSubmissions.add(submission);
             }
         }
+        putPhaseSubmissions(gameSession, LOCATION_OPTION_MAKE_CHOICE_VOTING, optionSubmissions);
     }
 
     /**
@@ -1023,10 +1139,10 @@ public class CollaborativeTextHelper {
     private void handleLocationVoting(GameSession gameSession) {
         try {
             String gameCode = gameSession.getGameCode();
-            CollaborativeTextPhase phase = gameSession.getCollaborativeTextPhase(LOCATION_VOTING.name());
-            if (phase == null || phase.getPlayerVotes() == null) return;
+            Map<String, List<PlayerVote>> playerVotes = getPhaseVotes(gameSession, LOCATION_VOTING);
+            Set<String> updatedPlayerIds = new HashSet<>();
 
-            for (Map.Entry<String, List<PlayerVote>> entry : phase.getPlayerVotes().entrySet()) {
+            for (Map.Entry<String, List<PlayerVote>> entry : playerVotes.entrySet()) {
                 String playerId = entry.getKey();
                 List<PlayerVote> votes = entry.getValue();
                 if (votes == null || votes.isEmpty()) continue;
@@ -1039,21 +1155,26 @@ public class CollaborativeTextHelper {
                         .findFirst()
                         .ifPresent(player -> {
                             player.setSelectedLocationId(locationId);
-                            player.setGameCode(gameCode);
-                            gameSessionDAO.updatePlayer(player);
+                            updatedPlayerIds.add(playerId);
                         });
             }
 
-            handleLocationTraits(gameSession);
+            updatedPlayerIds.addAll(handleLocationTraits(gameSession));
+            // Every voter's location and any location traits, in one write
+            gameSessionDAO.updatePlayers(gameCode, gameSession.getPlayers().stream()
+                    .filter(player -> updatedPlayerIds.contains(player.getAuthorId()))
+                    .toList());
         } catch (Exception e) {
             System.err.println("Failed to handle LOCATION_VOTING: " + e.getMessage());
             e.printStackTrace();
         }
     }
 
-    private void handleLocationTraits(GameSession gameSession) {
+    /** Grants each player their selected location's traits; returns who changed (the caller persists them). */
+    private Set<String> handleLocationTraits(GameSession gameSession) {
         String gameCode = gameSession.getGameCode();
-        List<Location> locations = gameSession.getAdventureMap() != null
+        Set<String> updatedPlayerIds = new HashSet<>();
+        List<Location> locations= gameSession.getAdventureMap() != null
                 ? gameSession.getAdventureMap().getLocations()
                 : adventureMapDAO.getLocations(gameCode);
 
@@ -1079,10 +1200,9 @@ public class CollaborativeTextHelper {
             for (Trait trait : newTraits) {
                 applyTraitToPlayers(trait, List.of(player));
             }
-
-            player.setGameCode(gameCode);
-            gameSessionDAO.updatePlayer(player);
+            updatedPlayerIds.add(player.getAuthorId());
         }
+        return updatedPlayerIds;
     }
 
     void setLocationTraitOutcomeDisplay(List<Player> players, Location playerLocation, ActivePlayerSession activePlayerSession) {
@@ -1109,7 +1229,7 @@ public class CollaborativeTextHelper {
 
         if (!outcomeMessages.isEmpty()) {
             activePlayerSession.setOutcomeDisplay(outcomeMessages);
-            activeSessionDAO.update(activePlayerSession);
+            activeSessionDAO.updateActivePlayerSession(activePlayerSession.getGameCode(), activePlayerSession);
         }
     }
 
@@ -1162,6 +1282,9 @@ public class CollaborativeTextHelper {
                 playersAssignedForDistribution.put(playerSortResult.getAssignedAuthor().getAuthorId(), playerSortResult);
             }
 
+            // Every new story (submitted and pre-canned), written together before the board
+            List<Story> newStories = new ArrayList<>();
+
             for (int i = 0; i < winningSubmissions.size(); i++) {
                 TextSubmission submission = winningSubmissions.get(i);
 
@@ -1190,12 +1313,25 @@ public class CollaborativeTextHelper {
                 // Create a new story with the encounterLabel and submission text
                 Story story = new Story();
                 story.setNewStoryId();
+                story.setRoundNumber(gameSession.getRoundNumber());
                 story.setPrompt(submission.getCurrentText());
                 story.setGameCode(gameCode);
                 story.setEncounterLabel(encounterLabel);
                 story.setCreatedAt(Timestamp.now());
                 if (storyLocation != null) {
                     story.setLocation(storyLocation);
+                }
+
+                if (submission.getAdditions() != null && !submission.getAdditions().isEmpty()) {
+                    List<Repercussion> submittedRepercussions = submission
+                            .getAdditions().stream()
+                            .filter(Objects::nonNull)
+                            .map(TextAddition::getRepercussion)
+                            .filter(Objects::nonNull)
+                            .toList();
+                    if (!submittedRepercussions.isEmpty()) {
+                        story.setRepercussions(submittedRepercussions);
+                    }
                 }
                 String clarifier = submission.getOutcomeTypeWithLabel().getClarifier();
                 if (clarifier != null && !clarifier.isEmpty()) {
@@ -1209,7 +1345,8 @@ public class CollaborativeTextHelper {
                                     .stream().map(Repercussion::getRepercussionType).toList();
                             if (!repercussionTypes.isEmpty()
                                     && repercussionTypes.stream().allMatch(t -> RepercussionType.ALL_PLAYERS.getName().equals(t))) {
-                                story.setPlayerIds(gameSession.getPlayers().stream().map(Player::getAuthorId).toList());
+                                List<Player> impactedPlayers = getPlayersAtStoryLocation(gameSession.getPlayers(), story);
+                                story.setPlayerIds(impactedPlayers.stream().map(Player::getAuthorId).toList());
                             }
                         }
                     }
@@ -1228,7 +1365,7 @@ public class CollaborativeTextHelper {
                     story.getPlayerIds().add(playerId);
                 }
 
-                storyDAO.createStory(story);
+                newStories.add(story);
 
                 // Create encounter with the story
                 Encounter encounter = new Encounter(
@@ -1250,8 +1387,9 @@ public class CollaborativeTextHelper {
                 String playerId = playersAssignedForDistribution.get(preCannedStory.getAuthorId()).getPlayer().getAuthorId();
                 preCannedStory.setPlayerId(playerId);
                 preCannedStory.getPlayerIds().add(playerId);
+                preCannedStory.setRoundNumber(gameSession.getRoundNumber());
 
-                storyDAO.createStory(preCannedStory);
+                newStories.add(preCannedStory);
 
                 Encounter encounter = new Encounter(
                     preCannedStory.getEncounterLabel(),
@@ -1264,12 +1402,25 @@ public class CollaborativeTextHelper {
                 gameBoard.setEncounter(x, y, encounter);
             }
 
+            storyDAO.createStories(gameCode, newStories, gameSession.getRoundNumber());
+
             // Update the game board in Firestore
             gameSessionDAO.updateDungeonGrid(gameCode, gameBoard);
         } catch (Exception e) {
             System.err.println("Failed to handle WHAT_HAPPENS_HERE (streamlined): " + e.getMessage());
             e.printStackTrace();
         }
+    }
+
+    private List<Player> getPlayersAtStoryLocation(List<Player> allPlayers, Story story) {
+        if (story.getLocation() == null || story.getLocation().getId() == null || story.getLocation().getId().isEmpty()) {
+            return allPlayers;
+        }
+
+        return allPlayers
+                .stream()
+                .filter(player -> player.getSelectedLocationId().equals(story.getLocation().getId()))
+                .toList();
     }
 
     private List<Story> getPreCannedStories(GameSession gameSession, List<TextSubmission> winningSubmissions) {
@@ -1336,7 +1487,22 @@ public class CollaborativeTextHelper {
                         "Smart People, Ugh",
                         "Your Parents!",
                         "A Crystal of Pure Fear",
-                        "A Treasure Chest"
+                        "A Treasure Chest",
+                        "A pile of buttons",
+                        "Abnormally large mice",
+                        "The Sing Song Man",
+                        "Scissor Face",
+                        "A Woman spouting poetry",
+                        "Ugnub the Wise",
+                        "A pool of deep water",
+                        "Gnats!",
+                        "Zebra frog babies",
+                        "The Tall Far Bear",
+                        "A nest of eggs",
+                        "Snowmen",
+                        "Snowomen",
+                        "A Gnarled Mercenary",
+                        "Goesa, Queen of the Fae"
                 )
         );
     }
@@ -1361,8 +1527,10 @@ public class CollaborativeTextHelper {
                 return;
             }
 
-            // Get WHAT_CAN_WE_TRY phase to remove submissions
-            CollaborativeTextPhase whatCanWeTryPhase = gameSession.getCollaborativeTextPhase(WHAT_CAN_WE_TRY.name());
+            // WHAT_CAN_WE_TRY submissions to remove (one per resolved option), deleted in one batch below
+            Set<String> resolvedWhatCanWeTryIds = new LinkedHashSet<>();
+            // Stories the winners add options/forks to, written once each in one transaction below
+            List<Story> updatedStories = new ArrayList<>();
 
             // Process each winning submission
             for (TextSubmission winner : winningSubmissions) {
@@ -1430,21 +1598,18 @@ public class CollaborativeTextHelper {
                                     }
                                 }
 
-                                storyDAO.updateStory(matchingStory);
+                                updatedStories.add(matchingStory);
 
                                 // Remove the submission from WHAT_CAN_WE_TRY phase that matches subType.id
-                                if (whatCanWeTryPhase != null) {
-                                    boolean removed = whatCanWeTryPhase.removeSubmissionById(optionId);
-                                    if (removed) {
-                                        // Update the phase in Firestore
-                                        collaborativeTextDAO.updateCollaborativeTextPhaseAtomically(gameCode, WHAT_CAN_WE_TRY.name(), whatCanWeTryPhase);
-                                    }
-                                }
+                                resolvedWhatCanWeTryIds.add(optionId);
                             }
                         }
                     }
                 }
             }
+
+            storyDAO.updateStories(updatedStories);
+            collaborativeTextDAO.deleteSubmissions(PhasePaths.phasePath(gameSession, WHAT_CAN_WE_TRY), resolvedWhatCanWeTryIds);
 
             if (gameSession.getGameState() == GameState.HOW_DOES_THIS_RESOLVE_AGAIN) {
                 removeEncountersWithNoOptions(gameSession, stories, gameCode);
@@ -1526,12 +1691,9 @@ public class CollaborativeTextHelper {
                     outcomeDisplay.add("Visiting " + location.getLabel() + " granted the trait \"" + trait.getTraitLabel() + "\"!");
                 }
 
-                for (Player player : storyPlayer) {
-                    if (updatedPlayerIds.contains(player.getAuthorId())) {
-                        player.setGameCode(gameSession.getGameCode());
-                        gameSessionDAO.updatePlayer(player);
-                    }
-                }
+                gameSessionDAO.updatePlayers(gameSession.getGameCode(), storyPlayer.stream()
+                        .filter(player -> updatedPlayerIds.contains(player.getAuthorId()))
+                        .toList());
             }
 
             storyDAO.updateStory(story);
@@ -1540,7 +1702,7 @@ public class CollaborativeTextHelper {
                 ActivePlayerSession activePlayerSession = gameSession.getActivePlayerSession();
                 activePlayerSession.setGameCode(gameSession.getGameCode());
                 activePlayerSession.setOutcomeDisplay(outcomeDisplay);
-                activeSessionDAO.update(activePlayerSession);
+                activeSessionDAO.updateActivePlayerSession(activePlayerSession.getGameCode(), activePlayerSession);
             }
         } catch (Exception e) {
             System.err.println("Failed to handle LOCATION_OPTION_MAKE_CHOICE_VOTING: " + e.getMessage());
@@ -1612,7 +1774,7 @@ public class CollaborativeTextHelper {
             PlayerCoordinates newCoordinates = new PlayerCoordinates(newX, newY);
 
             gameSessionDAO.updatePlayerCoordinates(gameSession.getGameCode(), newCoordinates);
-            clearStoryWritingPhases(gameSession.getGameCode());
+            // No phase clearing needed: the next encounter's phases and votes get new paths (PhasePaths).
 
             Encounter encounter = gameBoard.getEncounter(newX, newY);
             return encounter;
@@ -1643,7 +1805,7 @@ public class CollaborativeTextHelper {
             String direction = winningSubmission.getSubmissionId();
 
             // Get current game session and player coordinates
-            GameSession gameSession = getGameSession(gameCode);
+            GameSession gameSession = gameSessionDAO.getGame(gameCode);
             GameBoard gameBoard = gameSession.getGameBoard();
             if (gameBoard == null) {
                 System.err.println("Game board not found for game: " + gameCode);
@@ -1677,33 +1839,8 @@ public class CollaborativeTextHelper {
             // Update player coordinates via DAO
             gameSessionDAO.updatePlayerCoordinates(gameCode, newCoordinates);
 
-            // Clear CollaborativeTextPhase objects for all story writing phases
-            clearStoryWritingPhases(gameCode);
         } catch (Exception e) {
             System.err.println("Failed to handle NAVIGATE_VOTING: " + e.getMessage());
-            e.printStackTrace();
-        }
-    }
-
-    /**
-     * Clears submissions and player votes from all story writing phases
-     * Called after navigation to reset phases for the next encounter
-     */
-    private void clearStoryWritingPhases(String gameCode) {
-        try {
-            // Clear all story writing phases
-            collaborativeTextDAO.clearPhase(gameCode, GameState.WHAT_HAPPENS_HERE.name(), true);
-            collaborativeTextDAO.clearPhase(gameCode, WHAT_CAN_WE_TRY.name(), true);
-            collaborativeTextDAO.clearPhase(gameCode, GameState.HOW_DOES_THIS_RESOLVE.name(), true);
-            collaborativeTextDAO.clearPhase(gameCode, GameState.LOCATION_VOTING.name(), false);
-            collaborativeTextDAO.clearPhase(gameCode, MAKE_PARTNER_CHOICE_VOTING.name(), false);
-            collaborativeTextDAO.clearPhase(gameCode, ACCEPT_PARTNER_CHOICE_VOTING.name(), true);
-            collaborativeTextDAO.clearPhase(gameCode, GameState.HOW_DOES_THIS_RESOLVE_AGAIN.name(), true);
-            collaborativeTextDAO.clearPhase(gameCode, GameState.MAKE_CHOICE_VOTING.name(), false);
-            collaborativeTextDAO.clearPhase(gameCode, GameState.NAVIGATE_VOTING.name(), false);
-            collaborativeTextDAO.clearPhase(gameCode, GameState.CAMPFIRE.name(), true);
-        } catch (Exception e) {
-            System.err.println("Failed to clear story writing phases: " + e.getMessage());
             e.printStackTrace();
         }
     }
@@ -1719,14 +1856,7 @@ public class CollaborativeTextHelper {
                 return;
             }
 
-            String phaseId = GameState.MAKE_CHOICE_VOTING.name();
-
-            if (gameSession.getCollaborativeTextPhases().get(phaseId) != null
-                    && gameSession.getCollaborativeTextPhases().get(phaseId).getSubmissions() != null
-                    && !gameSession.getCollaborativeTextPhases().get(phaseId).getSubmissions().isEmpty()) {
-                collaborativeTextDAO.clearPhase(gameSession.getGameCode(), phaseId, true);
-            }
-
+            List<TextSubmission> optionSubmissions = new ArrayList<>();
             for (TextSubmission winningSubmission : winningSubmissions) {
                 if (winningSubmission.getOutcomeType() == null || winningSubmission.getOutcomeType().isEmpty()) {
                     continue;
@@ -1745,8 +1875,9 @@ public class CollaborativeTextHelper {
                     submission.setAdditions(new ArrayList<>(winningSubmission.getAdditions()));
                 }
 
-                collaborativeTextDAO.addSubmissionAtomically(gameSession.getGameCode(), phaseId, submission);
+                optionSubmissions.add(submission);
             }
+            putPhaseSubmissions(gameSession, MAKE_CHOICE_VOTING, optionSubmissions);
         } catch (Exception e) {
             System.err.println("Failed to initialize MAKE_CHOICE_VOTING phase: " + e.getMessage());
             e.printStackTrace();
@@ -1765,12 +1896,15 @@ public class CollaborativeTextHelper {
                 System.err.println("No forks found for selectedOption in MAKE_OUTCOME_CHOICE_VOTING initialization");
                 return;
             }
-
-            String phaseId = GameState.MAKE_OUTCOME_CHOICE_VOTING.name();
-
-            for (OutcomeFork outcomeFork : selectedOption.getOutcomeForks()) {
-                collaborativeTextDAO.addSubmissionAtomically(gameSession.getGameCode(), phaseId, outcomeFork.getTextSubmission());
+            // GameSessionHelper skips MAKE_OUTCOME_CHOICE_VOTING unless there are 2+ forks. A lone fork
+            // (e.g. every round-0 option) can have a TextSubmission with no submissionId, which can't
+            // be a Firestore document ID.
+            if (selectedOption.getOutcomeForks().size() < 2) {
+                return;
             }
+
+            putPhaseSubmissions(gameSession, MAKE_OUTCOME_CHOICE_VOTING,
+                    selectedOption.getOutcomeForks().stream().map(OutcomeFork::getTextSubmission).toList());
         } catch (Exception e) {
             System.err.println("Failed to initialize MAKE_OUTCOME_CHOICE_VOTING phase: " + e.getMessage());
             e.printStackTrace();
@@ -1779,27 +1913,22 @@ public class CollaborativeTextHelper {
 
     public void initializeMakePartnerChoiceVoting(String gameCode) {
         try {
-            GameSession gameSession = getGameSession(gameCode);
+            GameSession gameSession = gameSessionDAO.getGame(gameCode);
             List<Player> players = gameSession.getPlayers();
             if (players == null || players.isEmpty()) return;
 
-            String phaseId = GameState.MAKE_PARTNER_CHOICE_VOTING.name();
-
-            CollaborativeTextPhase partnerPhase = gameSession.getCollaborativeTextPhases().get(phaseId);
-
-            if (partnerPhase == null
-                    || partnerPhase.getSubmissions() == null
-                    || partnerPhase.getSubmissions().isEmpty()) {
-                for (Player player : players) {
-                    TextSubmission submission = new TextSubmission();
-                    submission.setSubmissionId(player.getAuthorId());
-                    submission.setCurrentText(player.getDisplayName());
-                    submission.setAuthorId(player.getAuthorId());
-                    submission.setCreatedAt(Timestamp.now());
-                    submission.setLastModified(Timestamp.now());
-                    collaborativeTextDAO.addSubmissionAtomically(gameCode, phaseId, submission);
-                }
+            // One submission per player, keyed by player ID, in this encounter's phase (PhasePaths).
+            List<TextSubmission> playerSubmissions = new ArrayList<>();
+            for (Player player : players) {
+                TextSubmission submission = new TextSubmission();
+                submission.setSubmissionId(player.getAuthorId());
+                submission.setCurrentText(player.getDisplayName());
+                submission.setAuthorId(player.getAuthorId());
+                submission.setCreatedAt(Timestamp.now());
+                submission.setLastModified(Timestamp.now());
+                playerSubmissions.add(submission);
             }
+            putPhaseSubmissions(gameSession, MAKE_PARTNER_CHOICE_VOTING, playerSubmissions);
         } catch (Exception e) {
             System.err.println("Failed to initialize MAKE_PARTNER_CHOICE_VOTING phase: " + e.getMessage());
             e.printStackTrace();
@@ -1808,26 +1937,24 @@ public class CollaborativeTextHelper {
     }
 
     public void initializeAcceptPartnerChoiceVoting(GameSession gameSession) {
+        initializeAcceptPartnerChoiceVoting(gameSession, loadPhase(gameSession, MAKE_PARTNER_CHOICE_VOTING));
+    }
+
+    /**
+     * @param makePartnerPhase this encounter's MAKE_PARTNER_CHOICE_VOTING phase, already loaded with its votes
+     */
+    public void initializeAcceptPartnerChoiceVoting(GameSession gameSession, CollaborativeTextPhase makePartnerPhase) {
         try {
-            CollaborativeTextPhase makePartnerPhase = gameSession.getCollaborativeTextPhase(GameState.MAKE_PARTNER_CHOICE_VOTING.name());
-            if (makePartnerPhase == null || makePartnerPhase.getPlayerVotes() == null
-                    || makePartnerPhase.getSubmissions() == null) return;
 
             Set<String> votedForIds = makePartnerPhase.getPlayerVotes().values().stream()
                     .flatMap(List::stream)
                     .map(PlayerVote::getSubmissionId)
                     .collect(Collectors.toSet());
 
-            String phaseId = GameState.ACCEPT_PARTNER_CHOICE_VOTING.name();
-            CollaborativeTextPhase acceptPartnerPhase = gameSession.getCollaborativeTextPhase(phaseId);
-            if (acceptPartnerPhase != null && acceptPartnerPhase.getSubmissions() != null && !acceptPartnerPhase.getSubmissions().isEmpty()) return;
-
-            String gameCode = gameSession.getGameCode();
-            for (TextSubmission submission : makePartnerPhase.getSubmissions()) {
-                if (votedForIds.contains(submission.getSubmissionId())) {
-                    collaborativeTextDAO.addSubmissionAtomically(gameCode, phaseId, submission);
-                }
-            }
+            List<TextSubmission> votedForSubmissions = makePartnerPhase.getSubmissions().stream()
+                    .filter(submission -> votedForIds.contains(submission.getSubmissionId()))
+                    .toList();
+            putPhaseSubmissions(gameSession, ACCEPT_PARTNER_CHOICE_VOTING, votedForSubmissions);
         } catch (Exception e) {
             System.err.println("Failed to initialize ACCEPT_PARTNER_CHOICE_VOTING phase: " + e.getMessage());
             e.printStackTrace();
@@ -1842,11 +1969,13 @@ public class CollaborativeTextHelper {
             Story story = gameSession.getStoryAtCurrentPlayerCoordinates();
             if (story == null) return;
 
+            // Both partnered stories, written together below
+            List<Story> updatedStories = new ArrayList<>();
             List<String> partnerIds = story.getPartnerIds();
             if (!partnerIds.contains(winnerPlayerId)) {
                 partnerIds.add(winnerPlayerId);
                 story.setPartnerIds(partnerIds);
-                storyDAO.updateStory(story);
+                updatedStories.add(story);
             }
 
             // Also add story.playerId as a partner on the winner's story at the same location
@@ -1865,10 +1994,11 @@ public class CollaborativeTextHelper {
                             if (!partnerStoryPartnerIds.contains(storyPlayerId)) {
                                 partnerStoryPartnerIds.add(storyPlayerId);
                                 partnerStory.setPartnerIds(partnerStoryPartnerIds);
-                                storyDAO.updateStory(partnerStory);
+                                updatedStories.add(partnerStory);
                             }
                         });
             }
+            storyDAO.updateStories(updatedStories);
             addRelationshipTraitsToPlayers(gameSession, winnerPlayerId, storyPlayerId);
         } catch (Exception e) {
             System.err.println("Failed to handle ACCEPT_PARTNER_CHOICE_VOTING: " + e.getMessage());
@@ -1894,8 +2024,7 @@ public class CollaborativeTextHelper {
 
             applyTraitToPlayers(new Trait(partnerId, relationshipLabel + "(" + storyPlayer.getUserName() + ")",  TraitType.RELATIONSHIP), List.of(partneredPlayer));
             applyTraitToPlayers(new Trait(partnerId, relationshipLabel + "(" + partneredPlayer.getUserName() + ")",  TraitType.RELATIONSHIP), List.of(storyPlayer));
-            gameSessionDAO.updatePlayer(partneredPlayer);
-            gameSessionDAO.updatePlayer(storyPlayer);
+            gameSessionDAO.updatePlayers(gameSession.getGameCode(), List.of(partneredPlayer, storyPlayer));
         }
     }
 
@@ -1905,7 +2034,7 @@ public class CollaborativeTextHelper {
     private void createPlayerStatForFearPhase(String gameCode, TextSubmission winningSubmission) {
         try {
             // Get the game session to access the adventure map
-            GameSession gameSession = getGameSession(gameCode);
+            GameSession gameSession = gameReadHelper.getGameWithMap(gameCode);
             if (gameSession.getAdventureMap() == null) {
                 gameSession.setAdventureMap(new AdventureMap());
             }
@@ -1938,7 +2067,7 @@ public class CollaborativeTextHelper {
     private void createPlayerStatsForCapablePhase(String gameCode, List<TextSubmission> winningSubmissions) {
         try {
             // Get the game session to access the adventure map
-            GameSession gameSession = getGameSession(gameCode);
+            GameSession gameSession = gameReadHelper.getGameWithMap(gameCode);
             if (gameSession.getAdventureMap() == null) {
                 gameSession.setAdventureMap(new AdventureMap());
             }
@@ -1968,7 +2097,7 @@ public class CollaborativeTextHelper {
     }
 
     public List<RepercussionTypeOption> getPlayerRepercussionTypes(String gameCode, String authorId) {
-        GameSession gameSession = getGameSession(gameCode);
+        GameSession gameSession = gameSessionDAO.getGame(gameCode);
         Player player = gameSession.getPlayers().stream()
                 .filter(p -> p.getAuthorId().equals(authorId))
                 .findFirst()
@@ -1994,179 +2123,13 @@ public class CollaborativeTextHelper {
     }
 
     /**
-     * Gets the phase information for collaborative text based on the current game state
-     * @param gameCode The game code
-     * @return CollaborativeTextPhaseInfo with phase question, instructions, mode, and mode instructions
-     */
-    public CollaborativeTextPhaseInfo getCollaborativeTextPhaseInfo(String gameCode) {
-        GameSession gameSession = gameSessionDAO.getGame(gameCode);
-        GameState gameState = gameSession.getGameState();
-        GameSessionDisplay gameSessionDisplay = adventureMapHelper.getGameSessionDisplay(gameCode);
-        String entityName = gameSessionDisplay.getEntity() != null && !gameSessionDisplay.getEntity().isEmpty() 
-            ? gameSessionDisplay.getEntity() 
-            : "the Entity";
-
-        PhaseBaseInfo baseInfo = gameState.getPhaseBaseInfo(entityName, gameSession.getRoundNumber(), gameSessionDisplay);
-        PhaseType phaseType = determinePhaseType(gameState, baseInfo);
-
-        String phaseInstructions = getPhaseInstructionsForMode(gameState, phaseType, baseInfo);
-
-        CollaborativePhaseTypeInstructions collaborativeModeInstructions = getCollaborativeModeInstructions(
-            baseInfo.collaborativeMode(), 
-            phaseType, 
-            gameState
-        );
-
-        Story storyToIterateOn = gameSession.getStoryAtCurrentPlayerCoordinates();
-
-        List<TextSubmission> locationVotingSubmissions = null;
-        if (gameState == GameState.LOCATION_VOTING || gameState == GameState.LOCATION_WINNING) {
-            CollaborativeTextPhase locationPhase = collaborativeTextDAO.getCollaborativeTextPhase(
-                    gameCode, GameState.LOCATION_VOTING.name());
-            if (locationPhase != null) {
-                locationVotingSubmissions = locationPhase.getSubmissions();
-            }
-        }
-
-        List<Player> activePlayers = null;
-        List<Player> playersAtLocation = null;
-        if (storyToIterateOn != null && storyToIterateOn.getLocation() != null
-                && storyToIterateOn.getLocation().getId() != null
-                && !storyToIterateOn.getLocation().getId().isEmpty()) {
-            String locationId = storyToIterateOn.getLocation().getId();
-            List<String> storyPlayerIds = storyToIterateOn.getPlayerIds();
-            List<Player> allPlayers = gameSession.getPlayers();
-            activePlayers = allPlayers.stream()
-                    .filter(p -> storyPlayerIds.contains(p.getAuthorId()))
-                    .collect(Collectors.toList());
-            playersAtLocation = allPlayers.stream()
-                    .filter(p -> locationId.equals(p.getSelectedLocationId()))
-                    .collect(Collectors.toList());
-        }
-
-        return new CollaborativeTextPhaseInfo(
-            gameState.getPhaseId(),
-            baseInfo.phaseQuestion(),
-            phaseInstructions,
-            baseInfo.collaborativeMode(),
-            collaborativeModeInstructions.phaseModeInstructions(),
-            storyToIterateOn,
-            phaseType,
-            baseInfo.showGameBoard(),
-            locationVotingSubmissions,
-            activePlayers,
-            playersAtLocation,
-            collaborativeModeInstructions
-        );
-    }
-
-    /**
-     * Determines the phase type by checking which game state in PhaseBaseInfo matches the current game state
-     */
-    private PhaseType determinePhaseType(GameState gameState, PhaseBaseInfo baseInfo) {
-        if (gameState == baseInfo.collaboratingState()) {
-            return PhaseType.SUBMISSION;
-        } else if (gameState == baseInfo.votingState()) {
-            return PhaseType.VOTING;
-        } else if (gameState == baseInfo.winningState()) {
-            return PhaseType.WINNING;
-        }
-        // Default fallback
-        return PhaseType.SUBMISSION;
-    }
-
-    /**
-     * Gets phase instructions based on the phase type
-     */
-    private String getPhaseInstructionsForMode(GameState gameState, PhaseType phaseType, PhaseBaseInfo baseInfo) {
-        return switch (phaseType) {
-            case SUBMISSION -> baseInfo.baseInstructions();
-            case VOTING -> {
-                if (gameState == GameState.LOCATION_VOTING) {
-                    yield "Each of us must choose our own path. Choose which path you will take and maybe you will meet your friends along the way!";
-                } else if (gameState == GameState.MAKE_CHOICE_VOTING || gameState == LOCATION_OPTION_MAKE_CHOICE_VOTING) {
-                    yield "Your time has come. Choose the action you wish to take from your device.";
-                } else if (gameState == MAKE_PARTNER_CHOICE_VOTING) {
-                    yield "There are other players here! Decide if you trust them enough to partner with them.";
-                } else if (gameState == ACCEPT_PARTNER_CHOICE_VOTING) {
-                    yield "Someone is being asked if they want to partner up. Look to your device and decide whether you accept.";
-                } else {
-                    yield "Set fate in motion. Rank the descriptions on your device starting with your favorite first.";
-                }
-            }
-            case WINNING -> {
-                if (gameState == GameState.WHAT_WILL_BECOME_OF_US_VOTE_WINNER) {
-                    yield "The threads before us have now been sealed. Only our choices ahead can reveal them to us. Now we must build this place.";
-                } else if (gameState == GameState.WHAT_ARE_WE_CAPABLE_OF_VOTE_WINNERS) {
-                    yield "The winning submissions are...";
-                } else if (gameState == GameState.HOW_DOES_THIS_RESOLVE_WINNERS){
-                    yield "Now our heroes must make their choice. Choose from the options on your device and our resolution will be revealed.";
-                } else if (gameState == GameState.WHAT_CAN_WE_TRY_WINNERS || gameState == GameState.WHAT_HAPPENS_HERE_WINNER) {
-                    yield "The story so far...";
-                } else if (gameState == GameState.SET_ENCOUNTERS_WINNERS) {
-                    yield "These things have become part of this world";
-                } else if (gameState == GameState.CAMPFIRE_WINNERS) {
-                    yield "We talk long into the night...";
-                } else if (gameState == GameState.NAVIGATE_WINNER) {
-                    yield "You've decided to visit";
-                } else {
-                    yield "The player whose turn it is should read their story out loud!";
-                }
-            }
-        };
-    }
-
-    /**
-     * Gets collaborative mode instructions, reusing logic based on collaborative mode and phase type
-     */
-    private CollaborativePhaseTypeInstructions getCollaborativeModeInstructions(
-            CollaborativeMode collaborativeMode,
-            PhaseType phaseType,
-            GameState gameState
-        ) {
-        // For SUBMISSION phase, return mode-specific instructions
-        if (phaseType == PhaseType.SUBMISSION) {
-            if (collaborativeMode == CollaborativeMode.RAPID_FIRE) {
-                return new CollaborativePhaseTypeInstructions(
-                        "Submit as many ideas as you can from your device!",
-                        "",
-                        30
-                );
-            } else {
-                int maxCharacterLimit = gameState == WRITE_EPILOGUES ? 250 : 150;
-                String contributionPhaseInstruction =
-                        gameState == HOW_DOES_THIS_RESOLVE || gameState == HOW_DOES_THIS_RESOLVE_AGAIN ?
-                            "Players are adding to each other's submissions! Submit your writing to start using your player class ability on your friends' ideas!"
-                                : "Players are adding to each other's submissions! Submit your writing to start adding to your friends' ideas!";
-                // SHARE_TEXT mode
-                if (gameState == GameState.WHAT_WILL_BECOME_OF_US) {
-                    return new CollaborativePhaseTypeInstructions(
-                            "Your friends will help, but each of us starts with a different prompt for this one!",
-                            contributionPhaseInstruction,
-                            maxCharacterLimit
-                    );
-                } else {
-                    return new CollaborativePhaseTypeInstructions(
-                            "Look to your device and don't worry about thinking too hard about what you say. Your friends will help!",
-                            contributionPhaseInstruction,
-                            maxCharacterLimit
-                    );
-                }
-            }
-        }
-
-        // For VOTING and WINNING phases, return empty string (instructions are in phaseInstructions)
-        return CollaborativePhaseTypeInstructions.empty();
-    }
-
-    /**
      * Gets all encounterLabels from the AdventureMap for streamlined mode.
      * @param gameCode The game code
      * @return List of encounterLabels
      */
     public List<EncounterLabel> getEncounterLabels(String gameCode) {
         try {
-            GameSession gameSession = getGameSession(gameCode);
+            GameSession gameSession = gameReadHelper.getGameWithMap(gameCode);
             AdventureMap adventureMap = gameSession.getAdventureMap();
             if (adventureMap == null || adventureMap.getEncounterLabels() == null) {
                 return new ArrayList<>();
@@ -2196,9 +2159,8 @@ public class CollaborativeTextHelper {
             if (phaseId == GameState.SET_ENCOUNTERS) {
                 boolean locationVoting = featureFlagHelper.getFlagValue("locationVoting");
                 if (!locationVoting) return new ArrayList<>();
-                CollaborativeTextPhase locationVotingPhase = gameSession.getCollaborativeTextPhase(LOCATION_VOTING.name());
-                if (locationVotingPhase == null || locationVotingPhase.getSubmissions() == null
-                        || locationVotingPhase.getSubmissions().isEmpty()) {
+                List<TextSubmission> submissions = getPhaseSubmissions(gameSession, LOCATION_VOTING);
+                if (submissions.isEmpty()) {
                     return new ArrayList<>();
                 }
                 List<Player> players = gameSession.getPlayers();
@@ -2210,7 +2172,6 @@ public class CollaborativeTextHelper {
                     }
                 }
                 if (playerIndex == -1) return new ArrayList<>();
-                List<TextSubmission> submissions = locationVotingPhase.getSubmissions();
                 TextSubmission assigned = submissions.get((playerIndex + 1) % submissions.size());
                 return Collections.singletonList(new OutcomeType(assigned.getSubmissionId(), assigned.getCurrentText()));
             } else if (phaseId == GameState.WHAT_HAPPENS_HERE) {
@@ -2287,10 +2248,7 @@ public class CollaborativeTextHelper {
                 List<OutcomeType> traitSubTypes = buildTraitSubTypes(storyContext, assignedStoryId, gameSession);
 
                 // Get WHAT_CAN_WE_TRY submissions to count related submissions per story
-                CollaborativeTextPhase whatCanWeTry = collaborativeTextDAO.getCollaborativeTextPhase(gameCode, WHAT_CAN_WE_TRY.name());
-                List<TextSubmission> whatCanWeTrySubmissions = (whatCanWeTry != null && whatCanWeTry.getSubmissions() != null)
-                        ? whatCanWeTry.getSubmissions()
-                        : new ArrayList<>();
+                List<TextSubmission> whatCanWeTrySubmissions = getPhaseSubmissions(gameSession, WHAT_CAN_WE_TRY);
 
                 // Get submissions related to the assigned story
                 List<TextSubmission> relatedSubmissions = whatCanWeTrySubmissions.stream()
@@ -2304,9 +2262,22 @@ public class CollaborativeTextHelper {
                         .sorted(Comparator.comparing(TextSubmission::getCreatedAt))
                         .toList();
 
+                // Team-up options are for the story's owner (who resolves it), not the player writing them
+                String storyOwnerId = storyContext.sortedStories().stream()
+                        .filter(s -> s.getStoryId().equals(assignedStoryId))
+                        .map(Story::getPlayerId)
+                        .findFirst().orElse(null);
+                List<OutcomeType> teamUpPlayers = getPlayerAtTheSameLocationOutcomeTypes(storyOwnerId, gameSession);
+
                 if (relatedSubmissions.isEmpty()) {
                     List<OutcomeType> preCanned = createPreCannedOptions(assignedStoryId, storyPrompt);
                     preCanned.getFirst().getSubTypes().addAll(traitSubTypes);
+                    preCanned.getFirst().getSubTypes().addAll(teamUpPlayers);
+
+                    OutcomeType assignedStory = storyContext.assignedStories().getFirst();
+                    if (assignedStory != null && assignedStory.getAssignedPlayerId() != null) {
+                        preCanned.getFirst().setAssignedPlayerId(assignedStory.getAssignedPlayerId());
+                    }
                     preCanned.getFirst().setHeaders(assignedStoryOutcomeType.getHeaders());
                     return preCanned;
                 }
@@ -2319,6 +2290,7 @@ public class CollaborativeTextHelper {
                         ))
                         .toList());
                 allSubTypes.addAll(traitSubTypes);
+                allSubTypes.addAll(teamUpPlayers);
 
                 assignedStoryOutcomeType.setSubTypes(allSubTypes);
                 return List.of(assignedStoryOutcomeType);
@@ -2357,7 +2329,9 @@ public class CollaborativeTextHelper {
                 }
 
                 return player.getTraits().stream()
-                        .filter(trait -> !trait.getTraitType().equals(TraitType.DESTINY))
+                        .filter(trait -> trait.getTraitType() != null
+                                && !trait.getTraitType().equals(TraitType.DESTINY)
+                        )
                         .map(trait -> {
                             OutcomeType ot = new OutcomeType(trait.getTraitId(), trait.getTraitLabel());
                             String traitId = trait.getTraitId();
@@ -2422,6 +2396,28 @@ public class CollaborativeTextHelper {
             System.err.println("Failed to get outcome types: " + e.getMessage());
             return new ArrayList<>();
         }
+    }
+
+    private static List<OutcomeType> getPlayerAtTheSameLocationOutcomeTypes(String storyOwnerId, GameSession gameSession) {
+        Player player = gameSession.getPlayers().stream()
+                .filter(owner -> owner.getAuthorId().equals(storyOwnerId)).toList().stream().findFirst().orElse(null);
+        if (player != null && player.getSelectedLocationId() != null) {
+            List<Player> playersAtTheSameLocation = gameSession.getPlayers().stream()
+                    .filter(otherPlayer -> !otherPlayer.getAuthorId().equals(storyOwnerId)
+                            && otherPlayer.getSelectedLocationId() != null
+                            && otherPlayer.getSelectedLocationId().equals(player.getSelectedLocationId()))
+                    .toList();
+            if (!playersAtTheSameLocation.isEmpty()) {
+                return playersAtTheSameLocation.stream()
+                        .map(playerAtTheSameLocation ->
+                                new OutcomeType(
+                                    playerAtTheSameLocation.getAuthorId(),
+                                    "Team up with " + playerAtTheSameLocation.getDisplayName()
+                                )
+                        ).toList();
+            }
+        }
+        return new ArrayList<>();
     }
 
     private static @NonNull List<EncounterLabel> getUnusedAssignedEncounterLabels(List<EncounterLabel> assignedPlayerEncounterLabels, List<Story> existingStories) {
@@ -2640,7 +2636,11 @@ public class CollaborativeTextHelper {
             return new ArrayList<>();
         }
 
-        List<Trait> relevantTraits = new ArrayList<>(storyPlayers.getFirst().getTraits());
+        List<Trait> relevantTraits = storyPlayers.getFirst().getTraits()
+                .stream()
+                .filter(trait -> trait.getTraitType() == null
+                        || !trait.getTraitType().equals(TraitType.DESTINY))
+                .toList();
 
         List<String> existingOptionIds = storyContext.assignedStories().stream().flatMap(story -> story.getSubTypes().stream()).map(OutcomeType::getId).toList();
 
@@ -2657,7 +2657,7 @@ public class CollaborativeTextHelper {
 
         return relevantTraits.stream()
                 .map(trait -> new OutcomeType(trait.getTraitId(),
-                        (trait.getTraitType() != null ? "use " + trait.getTraitType() + ": " : "use trait: ") + trait.getTraitLabel()))
+                        (trait.getTraitType() != null ? "use " + trait.getTraitType().getName() + ": " : "use trait: ") + trait.getTraitLabel()))
                 .collect(Collectors.toList());
     }
 
@@ -2757,6 +2757,8 @@ public class CollaborativeTextHelper {
 
             Map<String, Integer> locationPlayerCount = new HashMap<>();
             List<TextSubmission> storyOptionSubmissions = new ArrayList<>();
+            // One starting story per player, written together before the board
+            List<Story> newStories = new ArrayList<>();
 
             for (int i = 0; i < players.size(); i++) {
                 Player player = players.get(i);
@@ -2823,7 +2825,8 @@ public class CollaborativeTextHelper {
                     }
                 }
 
-                storyDAO.createStory(story);
+                story.setRoundNumber(gameSession.getRoundNumber());
+                newStories.add(story);
 
                 Encounter encounter = new Encounter(
                         encounterLabel,
@@ -2834,6 +2837,7 @@ public class CollaborativeTextHelper {
                 gameBoard.setEncounter(currentX + i, y, encounter);
             }
 
+            storyDAO.createStories(gameCode, newStories, gameSession.getRoundNumber());
             gameSessionDAO.updateDungeonGrid(gameCode, gameBoard);
             initializeMakeChoiceVotingPhase(gameSession, storyOptionSubmissions);
         } catch (Exception e) {
@@ -2848,6 +2852,7 @@ public class CollaborativeTextHelper {
     }
 
     private void handleDefiningTraitsInternal(GameSession gameSession, List<TextSubmission> winningSubmissions) {
+        List<Player> updatedPlayers = new ArrayList<>();
         for (TextSubmission sub : winningSubmissions) {
             Player player = gameSession.getPlayers().stream()
                     .filter(p -> p.getAuthorId().equals(sub.getAuthorId()))
@@ -2882,9 +2887,9 @@ public class CollaborativeTextHelper {
             }
 
             player.setDefiningTraits(definingTraits);
-            player.setGameCode(gameSession.getGameCode());
-            gameSessionDAO.updatePlayer(player);
+            updatedPlayers.add(player);
         }
+        gameSessionDAO.updatePlayers(gameSession.getGameCode(), updatedPlayers);
     }
 
     public List<TextSubmission> getMakeChoiceVotingOutcomeForks(GameSession gameSession) {

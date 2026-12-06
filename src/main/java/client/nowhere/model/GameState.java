@@ -1,5 +1,7 @@
 package client.nowhere.model;
 
+import java.util.List;
+
 public enum GameState {
         INIT,
         WHERE_ARE_WE,
@@ -369,11 +371,63 @@ public enum GameState {
         }
 
         /**
-         * Gets the base phase information for this game state.
+         * Gets the base phase information for this game state. When the resulting collaborative mode is
+         * INFORMATION, prepends an assigned-reader instruction (who should read the text aloud) onto
+         * baseInstructions, computed from the sorted player list and current round.
          * @param entityName The name of the entity (used in some phase instructions)
          * @return PhaseBaseInfo containing phase question, instructions, collaborative mode, and related game states
          */
-        public PhaseBaseInfo getPhaseBaseInfo(String entityName, int roundNumber, GameSessionDisplay gameSessionDisplay) {
+        public PhaseBaseInfo getPhaseBaseInfo(String entityName, int roundNumber, GameSessionDisplay gameSessionDisplay, List<Player> playerSortedByJoinedAt) {
+                PhaseBaseInfo baseInfo = getPhaseBaseInfoInternal(entityName, roundNumber, gameSessionDisplay);
+                if (baseInfo.collaborativeMode() != CollaborativeMode.INFORMATION) {
+                        return baseInfo;
+                }
+
+                String readerInstruction = getAssignedReaderInstruction(getPhaseId(), playerSortedByJoinedAt, roundNumber);
+                if (readerInstruction == null) {
+                        return baseInfo;
+                }
+
+                return new PhaseBaseInfo(
+                        baseInfo.phaseQuestion(),
+                        readerInstruction + "\n \n" + baseInfo.baseInstructions(),
+                        baseInfo.collaborativeMode(),
+                        baseInfo.collaboratingState(),
+                        baseInfo.votingState(),
+                        baseInfo.winningState(),
+                        baseInfo.showGameBoard()
+                );
+        }
+
+        /**
+         * Builds the "Have X read the story out loud!" instruction for INFORMATION-mode phases.
+         * PREAMBLE assigns the second joined player, ENDING_PREAMBLE assigns the middle player offset
+         * by roundNumber (wrapping safely regardless of player count), and every other phase defaults
+         * to the last joined player. Returns null if there's no player list to assign from.
+         */
+        private static String getAssignedReaderInstruction(GameState phaseId, List<Player> playerSortedByJoinedAt, int roundNumber) {
+                if (playerSortedByJoinedAt == null || playerSortedByJoinedAt.isEmpty()) {
+                        return null;
+                }
+
+                Player assignedReader;
+                if (phaseId == PREAMBLE && playerSortedByJoinedAt.size() > 1) {
+                        assignedReader = playerSortedByJoinedAt.get(1);
+                } else if (phaseId == ENDING_PREAMBLE) {
+                        int numPlayers = playerSortedByJoinedAt.size();
+                        int middleIndex = ((numPlayers / 2 + roundNumber) % numPlayers + numPlayers) % numPlayers;
+                        assignedReader = playerSortedByJoinedAt.get(middleIndex);
+                } else {
+                        assignedReader = playerSortedByJoinedAt.getLast();
+                }
+
+                if (assignedReader == null) {
+                        return null;
+                }
+                return "Have " + assignedReader.getDisplayName() + " read the text below out loud!";
+        }
+
+        private PhaseBaseInfo getPhaseBaseInfoInternal(String entityName, int roundNumber, GameSessionDisplay gameSessionDisplay) {
                 // Determine which phase group this game state belongs to using getPhaseId()
                 GameState phaseId = getPhaseId();
 
@@ -413,7 +467,7 @@ public enum GameState {
 
                 if (phaseId == ENDING_PREAMBLE) {
                     return new PhaseBaseInfo(
-                            gameSessionDisplay.getEndingDescription(),
+                            gameSessionDisplay.getGoalDescription(),
                             "We must now make our final selection. We'll soon understand how our journey has changed all of us.",
                             CollaborativeMode.INFORMATION,
                             ENDING_PREAMBLE,
@@ -708,11 +762,14 @@ public enum GameState {
 
     public int getOutcomeTypeOffset(int playerCount) {
         return switch (this) {
-            case WHAT_HAPPENS_HERE -> playerCount > 4 ? 2 : 1;
+            // Must stay in sync with MAKE_CHOICE_VOTING (its negation): authors write for player +1, and that
+            // player becomes the story owner. HOW_DOES_THIS_RESOLVE and WHAT_CAN_WE_TRY are tuned around this.
+            case WHAT_HAPPENS_HERE -> 1;
             case WHAT_CAN_WE_TRY -> playerCount > 4 ? 2 : 0; //Also 1 for the other option
-            case HOW_DOES_THIS_RESOLVE, HOW_DOES_THIS_RESOLVE_AGAIN -> playerCount > 4 ? 3 : 2;
-            case MAKE_CHOICE_VOTING -> -1;
-            case WRITE_EPILOGUES -> playerCount > 4 ? -2 : -1;
+            // Never lands a writer on a story they own (owner = author + 1). With 3 players there is no
+            // free seat, so the outcome writer doubles as the WHAT_CAN_WE_TRY option writer.
+            case HOW_DOES_THIS_RESOLVE, HOW_DOES_THIS_RESOLVE_AGAIN -> playerCount > 4 ? 3 : (playerCount == 3 ? 1 : 2);
+            case WRITE_EPILOGUES, MAKE_CHOICE_VOTING -> WHAT_HAPPENS_HERE.getOutcomeTypeOffset(playerCount) * -1;
             default -> 1;
         };
     }

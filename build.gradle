@@ -15,10 +15,19 @@ java {
 	}
 }
 
+sourceSets {
+	integrationTest {
+		compileClasspath += sourceSets.main.output + sourceSets.test.output
+		runtimeClasspath += sourceSets.main.output + sourceSets.test.output
+	}
+}
+
 configurations {
 	compileOnly {
 		extendsFrom annotationProcessor
 	}
+	integrationTestImplementation.extendsFrom testImplementation
+	integrationTestRuntimeOnly.extendsFrom testRuntimeOnly
 }
 
 repositories {
@@ -33,10 +42,19 @@ ext {
 
 dependencies {
 	implementation 'org.springframework.boot:spring-boot-starter-web'
+	implementation 'org.springframework.boot:spring-boot-starter-actuator'
+	implementation 'org.springframework.boot:spring-boot-starter-aop'
+	implementation 'io.micrometer:micrometer-registry-stackdriver'
+	implementation 'io.micrometer:micrometer-tracing-bridge-otel'
+	// 0.27.0 is built against OpenTelemetry 1.31.0, the version Spring Boot 3.2 manages
+	implementation 'com.google.cloud.opentelemetry:exporter-trace:0.27.0'
 	implementation 'com.google.cloud:spring-cloud-gcp-starter-storage'
+	// Background game state transitions (GameStateTransitionHelper); version from the libraries BOM
+	implementation 'com.google.cloud:google-cloud-tasks'
 	compileOnly 'org.projectlombok:lombok'
 	annotationProcessor 'org.projectlombok:lombok'
 	testImplementation 'org.springframework.boot:spring-boot-starter-test'
+	testImplementation 'io.opentelemetry:opentelemetry-sdk-testing'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 	compileOnly 'com.google.firebase:firebase-admin:1.32.0'
 	implementation 'com.google.firebase:firebase-admin:6.3.0'
@@ -52,6 +70,25 @@ dependencyManagement {
 
 tasks.named('test') {
 	useJUnitPlatform()
+}
+
+// Full-game HTTP integration tests against a real Firestore emulator.
+// Not part of `check`/`build` - start the emulator first (see src/integrationTest/README.md),
+// then run `./gradlew integrationTest`.
+tasks.register('integrationTest', Test) {
+	description = 'Runs full-game integration tests against the Firestore emulator.'
+	group = 'verification'
+	testClassesDirs = sourceSets.integrationTest.output.classesDirs
+	classpath = sourceSets.integrationTest.runtimeClasspath
+	useJUnitPlatform()
+	// One JVM per test class, run side by side. Each class creates its own game, so they don't
+	// share state - but they all hit the same sandbox backend, so run a single class on its own
+	// (--tests ...) when measuring latency. Override with -PintegrationForks=N (1 = sequential).
+	maxParallelForks = (project.findProperty('integrationForks') ?: '5') as int
+	forkEvery = 1
+	// These hit a live backend, so a run with unchanged code isn't "up to date" - always re-run.
+	outputs.upToDateWhen { false }
+	shouldRunAfter test
 }
 
 application {

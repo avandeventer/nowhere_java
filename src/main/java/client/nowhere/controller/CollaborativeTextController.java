@@ -1,6 +1,7 @@
 package client.nowhere.controller;
 
 import client.nowhere.helper.CollaborativeTextHelper;
+import client.nowhere.helper.CollaborativeTextPhaseInfoHelper;
 import client.nowhere.helper.VotingHelper;
 import client.nowhere.model.*;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -13,11 +14,13 @@ public class CollaborativeTextController {
 
     private final CollaborativeTextHelper collaborativeTextHelper;
     private final VotingHelper votingHelper;
+    private final CollaborativeTextPhaseInfoHelper collaborativeTextPhaseInfoHelper;
 
     @Autowired
-    public CollaborativeTextController(CollaborativeTextHelper collaborativeTextHelper,  VotingHelper votingHelper) {
+    public CollaborativeTextController(CollaborativeTextHelper collaborativeTextHelper, VotingHelper votingHelper, CollaborativeTextPhaseInfoHelper collaborativeTextPhaseInfoHelper) {
         this.collaborativeTextHelper = collaborativeTextHelper;
         this.votingHelper = votingHelper;
+        this.collaborativeTextPhaseInfoHelper = collaborativeTextPhaseInfoHelper;
     }
 
     @PostMapping("/collaborativeText")
@@ -57,7 +60,7 @@ public class CollaborativeTextController {
     @GetMapping("/collaborativeText/phaseInfo")
     @ResponseBody
     public CollaborativeTextPhaseInfo getCollaborativeTextPhaseInfo(@RequestParam String gameCode) {
-        return this.collaborativeTextHelper.getCollaborativeTextPhaseInfo(gameCode);
+        return this.collaborativeTextPhaseInfoHelper.getCollaborativeTextPhaseInfo(gameCode);
     }
 
     @GetMapping("/collaborativeText/outcomeTypes")

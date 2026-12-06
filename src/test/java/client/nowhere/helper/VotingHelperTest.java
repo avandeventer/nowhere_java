@@ -8,6 +8,8 @@ import client.nowhere.dao.CollaborativeTextDAO;
 import client.nowhere.dao.GameSessionDAO;
 import client.nowhere.dao.StoryDAO;
 import client.nowhere.model.*;
+import client.nowhere.util.InMemoryCollaborativeTextDAO;
+import client.nowhere.util.GameReads;
 import client.nowhere.util.TestJsonLoader;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -20,6 +22,7 @@ import org.mockito.MockitoAnnotations;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.Stream;
@@ -33,8 +36,7 @@ public class VotingHelperTest {
     @Mock
     private GameSessionDAO gameSessionDAO;
 
-    @Mock
-    private CollaborativeTextDAO collaborativeTextDAO;
+    private InMemoryCollaborativeTextDAO collaborativeTextDAO;
 
     @Mock
     private ActiveSessionHelper activeSessionHelper;
@@ -50,14 +52,23 @@ public class VotingHelperTest {
     @BeforeEach
     void setUp() {
         MockitoAnnotations.openMocks(this);
+        collaborativeTextDAO = new InMemoryCollaborativeTextDAO();
         // Manually construct VotingHelper with real OutcomeTypeHelper
         votingHelper = new VotingHelper(
                 gameSessionDAO,
                 collaborativeTextDAO,
                 activeSessionHelper,
                 outcomeTypeHelper,
-                storyDAO
-        );
+                storyDAO, GameReads.gameReadHelper(gameSessionDAO, storyDAO, null));
+    }
+
+    /**
+     * Loads a captured game session fixture and seeds the phases embedded in it into the in-memory DAO.
+     */
+    private GameSession loadGame(String fileName) throws IOException {
+        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson(fileName);
+        collaborativeTextDAO.seedFromFixture(gameSession, fileName);
+        return gameSession;
     }
 
     // ===== MAKE_CHOICE_VOTING TESTS =====
@@ -77,7 +88,7 @@ public class VotingHelperTest {
             String selectedOptionId
     ) throws IOException {
         // Arrange - Load test data
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson(gameSessionFileName);
+        GameSession gameSession = loadGame(gameSessionFileName);
         gameSession.setGameState(gameState);
         String gameCode = gameSession.getGameCode();
 
@@ -95,7 +106,7 @@ public class VotingHelperTest {
         Encounter encounterAtCoords = gameSession.getGameBoard().getEncounterAtPlayerCoordinates();
 
         // Mock the game session DAO
-        when(gameSessionDAO.getGame(gameCode)).thenReturn(gameSession);
+        GameReads.stub(gameSessionDAO, storyDAO, null, code -> gameSession);
 
         System.out.println("=== Testing coordinates (" + xCoordinate + ", " + yCoordinate + ") ===");
         System.out.println("Story at coordinates: " + (storyAtCoords != null ? storyAtCoords.getPrompt().substring(0, Math.min(50, storyAtCoords.getPrompt().length())) + "..." : "null"));
@@ -127,10 +138,12 @@ public class VotingHelperTest {
         assertEquals(expectedActivePlayerIds, activePlayerIds, "Active player IDs should rotate for each coordinate");
 
         for(Player player : gameSession.getPlayers()) {
-            if (!expectedActivePlayerIds.contains(player.getAuthorId())) {
-                verify(activeSessionHelper, times(1)).update(eq(gameCode), eq(gameSession.getGameState()), eq(player.getAuthorId()), eq(true));
+            boolean alreadyDone = Boolean.TRUE.equals(gameSession.getActiveGameStateSession().getIsPlayerDone().get(player.getAuthorId()));
+            if (!expectedActivePlayerIds.contains(player.getAuthorId()) && !alreadyDone) {
+                verify(activeSessionHelper, times(1)).markDoneInCheckedState(eq(gameCode), eq(gameSession.getGameState()), eq(List.of(player.getAuthorId())));
             } else {
-                verify(activeSessionHelper, never()).update(eq(gameCode), eq(gameSession.getGameState()), eq(player.getAuthorId()), eq(true));
+                // Active players aren't marked done, and players already done are skipped without a transaction
+                verify(activeSessionHelper, never()).markDoneInCheckedState(eq(gameCode), eq(gameSession.getGameState()), eq(List.of(player.getAuthorId())));
             }
         }
     }
@@ -166,10 +179,10 @@ public class VotingHelperTest {
     @Test
     void testGetVotingSubmissionsForPlayer_MAKE_CHOICE_VOTING_AllPlayersIteration() throws IOException {
         // Arrange - Load test data
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson("MAKE_CHOICE_VOTING_START.json");
+        GameSession gameSession = loadGame("MAKE_CHOICE_VOTING_START.json");
         String gameCode = gameSession.getGameCode();
 
-        when(gameSessionDAO.getGame(gameCode)).thenReturn(gameSession);
+        GameReads.stub(gameSessionDAO, storyDAO, null, code -> gameSession);
 
         System.out.println("=== All Players Iteration Test ===");
         System.out.println("Game Code: " + gameCode);
@@ -212,11 +225,11 @@ public class VotingHelperTest {
     @Test
     void testGetVotingSubmissionsForPlayer_MAKE_CHOICE_VOTING_VerifySubmissionContent() throws IOException {
         // Arrange
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson("MAKE_CHOICE_VOTING_START.json");
+        GameSession gameSession = loadGame("MAKE_CHOICE_VOTING_START.json");
         String gameCode = gameSession.getGameCode();
         String phaseId = GameState.MAKE_CHOICE_VOTING.name();
 
-        when(gameSessionDAO.getGame(gameCode)).thenReturn(gameSession);
+        GameReads.stub(gameSessionDAO, storyDAO, null, code -> gameSession);
 
         // Get the story at current coordinates
         Story currentStory = gameSession.getStoryAtCurrentPlayerCoordinates();
@@ -248,9 +261,9 @@ public class VotingHelperTest {
     @ParameterizedTest(name = "{0}")
     @MethodSource("provideMakeChoiceVotingScenarios")
     void testNonActivePlayersSetToDone() throws IOException {
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson("MAKE_CHOICE_VOTING_START.json");
+        GameSession gameSession = loadGame("MAKE_CHOICE_VOTING_START.json");
         String gameCode = gameSession.getGameCode();
-        when(gameSessionDAO.getGame(gameCode)).thenReturn(gameSession);
+        GameReads.stub(gameSessionDAO, storyDAO, null, code -> gameSession);
         String phaseId = gameSession.getGameState().getPhaseId().name();
         PlayerVote playerVote = new PlayerVote("", "24fca1a7-efc5-4813-8530-448f0e5c29d1", "edefbad5-4e7f-4769-9637-c7aa3c246c7f", 1);
         votingHelper.submitPlayerVotes(
@@ -261,17 +274,15 @@ public class VotingHelperTest {
         Story activeStory = gameSession.getStoryAtCurrentPlayerCoordinates();
         assertEquals(List.of("24fca1a7-efc5-4813-8530-448f0e5c29d1"), activeStory.getPlayerIds());
 
-        verify(collaborativeTextDAO, times(1)).addVoteAtomically(
-                eq(gameCode),
-                eq(phaseId),
-                eq(playerVote)
-        );
+        assertEquals(List.of(playerVote),
+                collaborativeTextDAO.allVotes(GameState.valueOf(phaseId)).get(playerVote.getPlayerId()));
 
-        for(Player player : gameSession.getPlayers()) {
-            if (!activeStory.getPlayerIds().contains(player.getAuthorId())) {
-                verify(activeSessionHelper, times(1)).update(eq(gameCode), eq(GameState.MAKE_CHOICE_VOTING), eq(player.getAuthorId()), eq(true));
-            }
-        }
+        // Every player outside the active story is marked done, all in one call
+        List<String> inactivePlayerIds = gameSession.getPlayers().stream()
+                .map(Player::getAuthorId)
+                .filter(authorId -> !activeStory.getPlayerIds().contains(authorId))
+                .toList();
+        verify(activeSessionHelper, times(1)).markDoneInCheckedState(eq(gameCode), eq(GameState.MAKE_CHOICE_VOTING), eq(inactivePlayerIds));
     }
 
     static Stream<Arguments> provideMakeChoiceVotingScenarios() {
@@ -284,9 +295,9 @@ public class VotingHelperTest {
 
         @Test
     void testPlayerIdsSetOnMakeOutcomeChoiceVote() throws IOException {
-        GameSession gameSession = TestJsonLoader.loadGameSessionFromJson("MAKE_OUTCOME_CHOICE_VOTING_START.json");
+        GameSession gameSession = loadGame("MAKE_OUTCOME_CHOICE_VOTING_START.json");
         String gameCode = gameSession.getGameCode();
-        when(gameSessionDAO.getGame(gameCode)).thenReturn(gameSession);
+        GameReads.stub(gameSessionDAO, storyDAO, null, code -> gameSession);
         PlayerVote playerVoteRank1 = new PlayerVote("", "f1805f47-b2c5-49a8-9cf1-c8a61845ad7b", "7d19c18e-d8c8-4189-8c22-87167321d840", 1);
         PlayerVote playerVoteRank2 = new PlayerVote("", "f1805f47-b2c5-49a8-9cf1-c8a61845ad7b", "0658b409-70a7-4f78-9633-455f2437ec26", 2);
 
@@ -296,6 +307,7 @@ public class VotingHelperTest {
         );
 
         //Verify active player for the story is set to done instead of being allowed to vote on their own outcomes
-        verify(activeSessionHelper, times(1)).update(eq(gameCode), eq(GameState.MAKE_OUTCOME_CHOICE_VOTING), eq("eaa157ee-9d88-4d49-a728-4c8abca37119"), eq(true));
+        verify(activeSessionHelper, times(1)).markDoneInCheckedState(eq(gameCode), eq(GameState.MAKE_OUTCOME_CHOICE_VOTING),
+                argThat((Collection<String> playerIds) -> playerIds.contains("eaa157ee-9d88-4d49-a728-4c8abca37119")));
     }
 }
