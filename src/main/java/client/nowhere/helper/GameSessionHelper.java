@@ -300,7 +300,7 @@ public class GameSessionHelper {
                     }
                     break;
                 case DEFINING_TRAITS_VOTING:
-                    collaborativeTextHelper.initializeDefiningTraits(gameSession.getGameCode());
+                    collaborativeTextHelper.initializeDefiningTraits(gameSession);
                     break;
                 case NAVIGATE_WINNER:
                     Story lastEncounterStory = gameSession.getStoryAtCurrentPlayerCoordinates();

@@ -224,8 +224,8 @@ public class FullGameScenario {
      *   timer ends, then writeTimerDone when its contribution timer (or any other writing phase's
      *   timer) ends (game-state-manager onTimerComplete / onContributionPhaseTimerComplete).
      * - Each player, in submission phases: GET /collaborativeText (loadCollaborativePhase), GET
-     *   /story for a chosen outcome type that carries a storyId clarifier, and in WRITE_EPILOGUES
-     *   GET /player/authorId for each epilogue player offered.
+     *   /story for a chosen outcome type that carries a storyId clarifier. (WRITE_EPILOGUES no
+     *   longer loads the epilogue player: its trait headers arrive on the outcome type.)
      * Not simulated: the player-client's GET /display and GET /game-board (only fetched when a
      * player taps "View Our World"), GET /victory (game-client only loads it in WRITE_ENDINGS,
      * which DUNGEON_MODE never reaches), and GET /collaborativeText/outcomeType. Failures on these
@@ -587,13 +587,6 @@ public class FullGameScenario {
         if (storyId != null) {
             bestEffort("GET /story", () -> client.getStoryRaw(gameCode, storyId));
         }
-        if (gameState == GameState.WRITE_EPILOGUES) {
-            for (OutcomeType outcomeType : outcomeTypes) {
-                if (outcomeType.getId() != null) {
-                    bestEffort("GET /player/authorId", () -> client.getPlayerByAuthorIdRaw(gameCode, outcomeType.getId()));
-                }
-            }
-        }
     }
 
     /** The storyId the player-client would load a Story for when this outcome type is selected, if any. */
@@ -726,31 +719,23 @@ public class FullGameScenario {
     }
 
     private void runVotingPhase(String gameCode, GameState gameState) {
-        boolean choosingFromOwnTraits = gameState == GameState.DEFINING_TRAITS_VOTING;
         forEachPlayer(authorId -> {
-            String submissionId;
-            if (choosingFromOwnTraits) {
-                List<OutcomeType> outcomeTypes = client.getOutcomeTypes(gameCode, authorId);
-                if (outcomeTypes.isEmpty()) {
-                    return null;
-                }
-                submissionId = outcomeTypes.get(0).getId();
-            } else {
-                List<TextSubmission> candidates = client.getVotingCandidates(gameCode, authorId);
-                if (candidates.isEmpty()) {
-                    return null;
-                }
-                // Vote for whichever candidate we deliberately built a scenario around, if any -
-                // otherwise fall back to the first candidate, same as before. This is what makes
-                // MAKE_CHOICE_VOTING/MAKE_OUTCOME_CHOICE_VOTING resolve deterministically for the
-                // stories buildRoundOneRepercussionScenarios set up, instead of depending on
-                // candidate order.
-                submissionId = candidates.stream()
-                        .map(TextSubmission::getSubmissionId)
-                        .filter(preferredWinningSubmissionIds::contains)
-                        .findFirst()
-                        .orElseGet(() -> candidates.get(0).getSubmissionId());
+            // DEFINING_TRAITS_VOTING candidates are the player's own trait options (a DEFINING and a
+            // PRICE submission per trait); voting the first picks their first trait as DEFINING.
+            List<TextSubmission> candidates = client.getVotingCandidates(gameCode, authorId);
+            if (candidates.isEmpty()) {
+                return null;
             }
+            // Vote for whichever candidate we deliberately built a scenario around, if any -
+            // otherwise fall back to the first candidate, same as before. This is what makes
+            // MAKE_CHOICE_VOTING/MAKE_OUTCOME_CHOICE_VOTING resolve deterministically for the
+            // stories buildRoundOneRepercussionScenarios set up, instead of depending on
+            // candidate order.
+            String submissionId = candidates.stream()
+                    .map(TextSubmission::getSubmissionId)
+                    .filter(preferredWinningSubmissionIds::contains)
+                    .findFirst()
+                    .orElseGet(() -> candidates.get(0).getSubmissionId());
             if (submissionId == null || submissionId.isEmpty()) {
                 return null;
             }
