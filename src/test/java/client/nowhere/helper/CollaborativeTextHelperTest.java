@@ -1711,11 +1711,13 @@ public class CollaborativeTextHelperTest {
                                 "Booty",  List.of("46a07fda-c3c9-46f8-985a-099d60368809"), // Tewdood is assigned to Booty
                                 "Goni", List.of("39f83760-aa80-46a7-88b5-cd051c299aa9") // Booty is assigned to Goni
                         ),
+                        // No one has chosen a defining trait in this fixture, so every trait of the
+                        // assigned player is offered as "Defining: ..."
                         Map.of(
-                                "Jen",    List.of("A bunch of quarters", "Your Old Self", "Sneaky Raccoons"), //Two unique encounters, and an all player story
-                                "Tedwood",     List.of("Your Old Self", "Your Old Self"), //Assigned a story and its sequel
-                                "Booty",  List.of("Flying Beasts", "Flying Beasts", "Your Old Self"), //A story, its sequel, and an all player story
-                                "Goni", List.of("The big-breasted beauty", "A box that is too small but also too big", "Your Old Self") //Two unique encounters, and an all player story
+                                "Jen",    List.of("Defining: Undead", "Defining: Gluttonous", "Defining: Shifty"), // Goni's traits
+                                "Tedwood",     List.of("Defining: Saucy", "Defining: Undead", "Defining: In Love"), // Jen's traits
+                                "Booty",  List.of("Defining: Wealthy", "Defining: Magical", "Defining: Alcoholic"), // Tedwood's traits
+                                "Goni", List.of("Defining: Magical", "Defining: Alcoholic", "Defining: Charming") // Booty's traits
                         ),
                         false
                 )

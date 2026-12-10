@@ -5,6 +5,5 @@ public enum CollaborativeMode {
     SHARE_TEXT,   // Collaborative mode - work together on shared text
     PLAYER_CONTENT,
     INFORMATION,
-    CHOOSE,       // Collaborative mode - choose from a set of options
 }
 

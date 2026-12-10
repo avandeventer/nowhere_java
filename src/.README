@@ -159,13 +159,17 @@ ENCOUNTER RESOLUTION
 ENDING_PREAMBLE
   │
   ▼
-DEFINING_TRAITS_VOTING → DEFINING_TRAITS_WINNER    [RAPID_FIRE]
-  Each player selects their defining trait and price from their own trait list
-  player.definingTraits populated
+DEFINING_TRAITS_VOTING → DEFINING_TRAITS_WINNER    [VOTING]
+  initializeDefiningTraits writes a DEFINING and a PRICE submission per (player, non-DESTINY trait)
+  Every player sees one synthetic central story (prompt from GameSessionDisplay.endingDescription)
+  and votes ONE of their own traits as either Defining or Price
+  player.definingTraits = [that one pick]   (DEFINING_TRAITS_WINNER is passed through immediately)
   │
   ▼
 WRITE_EPILOGUES → WRITE_EPILOGUES_WINNER           [SHARE_TEXT]
-  Players write about another player's character arc using definingTraits as OutcomeTypes
+  Each author writes about the character at index - offset: they see that player's pick as a
+  header and choose one of the player's remaining traits as the complementary type (Price or
+  Defining), then write against it. The winning epilogue adds that pick to player.definingTraits.
   Epilogue author marks whether destiny was achieved (stored in Ending.didWeSucceed)
   │
   ▼
@@ -184,8 +188,8 @@ index so no one writes about their own content.
 | `WHAT_CAN_WE_TRY` | Player gets 1–2 stories from offset players |
 | `HOW_DOES_THIS_RESOLVE` | Player gets one story; its WHAT_CAN_WE_TRY submissions are selectable subTypes |
 | `MAKE_CHOICE_VOTING` | Only players assigned to the current encounter vote |
-| `DEFINING_TRAITS_VOTING` | Each player selects from their own traits (no offset) |
-| `WRITE_EPILOGUES` | Player writes about the character at `index - offset` |
+| `DEFINING_TRAITS_VOTING` | Each player votes on their own trait options only (no offset) |
+| `WRITE_EPILOGUES` | Player writes about the character at `index - offset`, picking the complementary defining trait |
 
 Offsets come from `GameState.getOutcomeTypeOffset(playerCount)`. For a story written by player `a`
 in `WHAT_HAPPENS_HERE`:
