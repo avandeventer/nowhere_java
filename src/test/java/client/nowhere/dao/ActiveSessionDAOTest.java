@@ -1,6 +1,7 @@
 package client.nowhere.dao;
 
 import client.nowhere.model.ActiveGameStateSession;
+import client.nowhere.model.ActivePlayerSession;
 import client.nowhere.model.GameSession;
 import client.nowhere.model.GameState;
 import client.nowhere.model.Player;
@@ -112,6 +113,48 @@ class ActiveSessionDAOTest {
     }
 
     @Test
+    void theLastPlayerReadyToWrite_writesOnlyTheirFieldAndReportsEveryoneReady() {
+        readsReturn(readyGame(GameState.WHAT_HAPPENS_HERE, Map.of("A", true, "B", false)),
+                readyGame(GameState.WHAT_HAPPENS_HERE, Map.of("A", true, "B", true)));
+
+        assertTrue(dao.markPlayerReadyToWrite(GAME_CODE, GameState.WHAT_HAPPENS_HERE, "B"));
+
+        verify(gameSessionRef).update(eq(FieldPath.of("activePlayerSession", "isPlayerReadyToWrite", "B")), eq(true));
+        verify(db, never()).runTransaction(any());
+    }
+
+    @Test
+    void aPlayerReadyToWriteWhileOthersAreNot_doesNotReportEveryoneReady() {
+        readsReturn(readyGame(GameState.WHAT_HAPPENS_HERE, Map.of("A", false, "B", false)),
+                readyGame(GameState.WHAT_HAPPENS_HERE, Map.of("A", true, "B", false)));
+
+        assertFalse(dao.markPlayerReadyToWrite(GAME_CODE, GameState.WHAT_HAPPENS_HERE, "A"));
+    }
+
+    @Test
+    void anEmptyReadyMap_isNotEveryoneReady() {
+        readsReturn(readyGame(GameState.WHAT_HAPPENS_HERE, Map.of()));
+
+        assertFalse(dao.markPlayerReadyToWrite(GAME_CODE, GameState.WHAT_HAPPENS_HERE, "A"));
+    }
+
+    @Test
+    void readyToWriteForAPhaseTheGameHasLeft_writesNothing() {
+        readsReturn(readyGame(GameState.LOCATION_VOTING, Map.of()));
+
+        assertFalse(dao.markPlayerReadyToWrite(GAME_CODE, GameState.WHAT_HAPPENS_HERE, "A"));
+
+        verify(gameSessionRef, never()).update(any(FieldPath.class), any(), any(Object[].class));
+    }
+
+    @Test
+    void setStartTimer_writesOnlyStartTimer() {
+        dao.setStartTimer(GAME_CODE);
+
+        verify(gameSessionRef).update(eq(FieldPath.of("activePlayerSession", "startTimer")), eq(true));
+    }
+
+    @Test
     void lockTransition_locksTheCurrentStateAndTurnsOnLoading() {
         transactionReads(lockState(GameState.LOCATION_VOTING, null));
 
@@ -211,6 +254,14 @@ class ActiveSessionDAOTest {
         ActiveGameStateSession session = new ActiveGameStateSession();
         session.setDonePhase(new HashMap<>(donePhase));
         game.setActiveGameStateSession(session);
+        return game;
+    }
+
+    private static GameSession readyGame(GameState state, Map<String, Boolean> readyToWrite) {
+        GameSession game = game(state, Map.of());
+        ActivePlayerSession activePlayerSession = new ActivePlayerSession();
+        activePlayerSession.setIsPlayerReadyToWrite(new HashMap<>(readyToWrite));
+        game.setActivePlayerSession(activePlayerSession);
         return game;
     }
 

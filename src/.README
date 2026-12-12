@@ -57,7 +57,7 @@ src/main/java/client/nowhere/
 | `GameSession` | Top-level game; holds `GameState`, round number, player list, `AdventureMap`, `GameBoard` |
 | `GameState` | Enum driving the full state machine (see Phase Reference below) |
 | `ActiveGameStateSession` | Per-game phase status on the game document: done flags for the current state (`isPlayerDone`, `donePhase`) and, for the whole game, who submitted in each writing phase (`submittedPlayers`, keyed `PHASE:round`). Submissions themselves live under `rounds/{round}/phases/{phase}/submissions` |
-| `ActivePlayerSession` | Per-player live state: `startTimer`, `contributionPhaseActive`, `writeTimerDone` |
+| `ActivePlayerSession` | Per-player live state: `startTimer`, `contributionPhaseActive`, `writeTimerDone`, `isPlayerReadyToWrite`. In a writing game state every phone shows **Ready to write**; each press calls `PUT /activePlayerSession/readyToWrite`, which blindly sets that player's `isPlayerReadyToWrite` entry (`ActiveSessionDAO.markPlayerReadyToWrite`, the same write-then-read-back pattern as the done flags) and, once every player is true, sets `startTimer`, which starts the TV timer. The map is reset to all-false on every game state transition (`GameSessionHelper.updateGameSession`) and is never written by the generic `PUT /activePlayerSession` |
 | `AdventureMap` | Holds `EncounterLabel[]` — the named locations players create in world setup. A game's copy is its own document at `gameSessions/{gameCode}/adventureMap/map` (`AdventureMapDAO`, `PhasePaths.adventureMapPath`), not on the GameSession document; `GameSessionDAO.getGame` loads it into `GameSession.adventureMap`. Clients don't read it from Firestore: each loads `GET /display` once at startup (the display text plus `adventureMapName`, which isn't stored) for the start screen's map name and the phone's "View Our World" drawer; preamble/ending text reaches the TV through the phase info's `phaseQuestion` |
 | `GameBoard` | `DungeonGrid`: a `Map<"x,y", Encounter>` representing the dungeon |
 | `Encounter` | A single cell on the grid; links to a `Story` and an `EncounterLabel` |
@@ -159,13 +159,17 @@ ENCOUNTER RESOLUTION
 ENDING_PREAMBLE
   │
   ▼
-DEFINING_TRAITS_VOTING → DEFINING_TRAITS_WINNER    [RAPID_FIRE]
-  Each player selects their defining trait and price from their own trait list
-  player.definingTraits populated
+DEFINING_TRAITS_VOTING → DEFINING_TRAITS_WINNER    [VOTING]
+  initializeDefiningTraits writes a DEFINING and a PRICE submission per (player, non-DESTINY trait)
+  Every player sees one synthetic central story (prompt from GameSessionDisplay.endingDescription)
+  and votes ONE of their own traits as either Defining or Price
+  player.definingTraits = [that one pick]   (DEFINING_TRAITS_WINNER is passed through immediately)
   │
   ▼
 WRITE_EPILOGUES → WRITE_EPILOGUES_WINNER           [SHARE_TEXT]
-  Players write about another player's character arc using definingTraits as OutcomeTypes
+  Each author writes about the character at index - offset: they see that player's pick as a
+  header and choose one of the player's remaining traits as the complementary type (Price or
+  Defining), then write against it. The winning epilogue adds that pick to player.definingTraits.
   Epilogue author marks whether destiny was achieved (stored in Ending.didWeSucceed)
   │
   ▼
@@ -184,8 +188,8 @@ index so no one writes about their own content.
 | `WHAT_CAN_WE_TRY` | Player gets 1–2 stories from offset players |
 | `HOW_DOES_THIS_RESOLVE` | Player gets one story; its WHAT_CAN_WE_TRY submissions are selectable subTypes |
 | `MAKE_CHOICE_VOTING` | Only players assigned to the current encounter vote |
-| `DEFINING_TRAITS_VOTING` | Each player selects from their own traits (no offset) |
-| `WRITE_EPILOGUES` | Player writes about the character at `index - offset` |
+| `DEFINING_TRAITS_VOTING` | Each player votes on their own trait options only (no offset) |
+| `WRITE_EPILOGUES` | Player writes about the character at `index - offset`, picking the complementary defining trait |
 
 Offsets come from `GameState.getOutcomeTypeOffset(playerCount)`. For a story written by player `a`
 in `WHAT_HAPPENS_HERE`:

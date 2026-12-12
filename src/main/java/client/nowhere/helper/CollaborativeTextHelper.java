@@ -173,9 +173,12 @@ public class CollaborativeTextHelper {
             case GameState.HOW_DOES_THIS_RESOLVE, HOW_DOES_THIS_RESOLVE_AGAIN -> {
                 return phase.getSubmissionsWithoutParentSubmissions();
             }
-            case GameState.LOCATION_VOTING, GameState.DEFINING_TRAITS_VOTING -> {
+            case GameState.LOCATION_VOTING -> {
                 // Each player's selection is their own winner — return all submissions
                 return new ArrayList<>(phase.getSubmissions());
+            }
+            case GameState.DEFINING_TRAITS_VOTING -> {
+                return getDefiningTraitVoteWinners(phase);
             }
             default -> {
                 return calculateWinnersFromAdditions(phase, gameSession.getGameState(), featureFlagHelper.getFlagValue("locationVoting"));
@@ -267,19 +270,22 @@ public class CollaborativeTextHelper {
             && !textAddition.getOutcomeTypeWithLabel().getId().isEmpty()
         ) {
             newSubmission.setOutcomeTypeWithLabel(textAddition.getOutcomeTypeWithLabel());
-            
+
             // If outcomeTypeWithLabel has subTypes, use the first subType's id as outcomeType
-            // Otherwise, use the parent id
-            if (textAddition.getOutcomeTypeWithLabel().getSubTypes() != null
-                    && !textAddition.getOutcomeTypeWithLabel().getSubTypes().isEmpty()) {
-                OutcomeType firstSubType = textAddition.getOutcomeTypeWithLabel().getSubTypes().getFirst();
-                if (firstSubType != null && firstSubType.getId() != null && !firstSubType.getId().isEmpty()) {
-                    newSubmission.setOutcomeType(firstSubType.getId());
+            // Otherwise, use the parent id. WRITE_EPILOGUES keeps the client's outcomeType instead:
+            // it carries the destiny toggle (DESTINY_ACHIEVED), and the picked trait is subTypes[0].
+            if (gameSession.getGameState() != GameState.WRITE_EPILOGUES) {
+                if (textAddition.getOutcomeTypeWithLabel().getSubTypes() != null
+                        && !textAddition.getOutcomeTypeWithLabel().getSubTypes().isEmpty()) {
+                    OutcomeType firstSubType = textAddition.getOutcomeTypeWithLabel().getSubTypes().getFirst();
+                    if (firstSubType != null && firstSubType.getId() != null && !firstSubType.getId().isEmpty()) {
+                        newSubmission.setOutcomeType(firstSubType.getId());
+                    } else {
+                        newSubmission.setOutcomeType(textAddition.getOutcomeTypeWithLabel().getId());
+                    }
                 } else {
                     newSubmission.setOutcomeType(textAddition.getOutcomeTypeWithLabel().getId());
                 }
-            } else {
-                newSubmission.setOutcomeType(textAddition.getOutcomeTypeWithLabel().getId());
             }
         }
 
@@ -703,16 +709,30 @@ public class CollaborativeTextHelper {
         String gameCode = gameSession.getGameCode();
         List<String> existingEndingBodies = gameSession.getEndings() == null ? new ArrayList<>()
                 : gameSession.getEndings().stream().map(Ending::getEndingBody).toList();
+        List<Story> allStories = gameSession.getStories() == null ? List.of() : gameSession.getStories();
+        Map<String, Player> updatedPlayers = new LinkedHashMap<>();
         winningSubmissions.forEach(sub -> {
             OutcomeType outcomeTypeWithLabel = sub.getOutcomeTypeWithLabel();
-            List<Story> associatedStories = new ArrayList<>();
-            if (outcomeTypeWithLabel != null
+            OutcomeType pickedTrait = outcomeTypeWithLabel != null
                     && outcomeTypeWithLabel.getSubTypes() != null
-                    && !outcomeTypeWithLabel.getSubTypes().isEmpty()) {
-                OutcomeType firstSubType = outcomeTypeWithLabel.getSubTypes().getFirst();
-                if (firstSubType != null && firstSubType.getSubTypes() != null && !firstSubType.getSubTypes().isEmpty()) {
-                    OutcomeType storySubType = firstSubType.getSubTypes().getFirst();
-                    associatedStories = storyDAO.getAuthorStoriesByStoryId(gameCode, storySubType.getId());
+                    && !outcomeTypeWithLabel.getSubTypes().isEmpty()
+                    ? outcomeTypeWithLabel.getSubTypes().getFirst() : null;
+
+            List<Story> associatedStories = new ArrayList<>();
+            if (pickedTrait != null && pickedTrait.getClarifier() != null && !pickedTrait.getClarifier().isEmpty()) {
+                associatedStories = allStories.stream()
+                        .filter(story -> pickedTrait.getClarifier().equals(story.getStoryId()))
+                        .collect(Collectors.toList());
+            }
+
+            if (outcomeTypeWithLabel != null && pickedTrait != null) {
+                // computeIfAbsent leaves the map untouched when the player isn't found
+                Player assignedPlayer = updatedPlayers.computeIfAbsent(outcomeTypeWithLabel.getId(), playerId ->
+                        gameSession.getPlayers().stream()
+                                .filter(p -> p.getAuthorId().equals(playerId))
+                                .findFirst().orElse(null));
+                if (assignedPlayer != null) {
+                    addComplementaryDefiningTrait(assignedPlayer, pickedTrait);
                 }
             }
 
@@ -728,6 +748,38 @@ public class CollaborativeTextHelper {
                 endingDAO.createEnding(gameCode, ending);
             }
         });
+        if (!updatedPlayers.isEmpty()) {
+            gameSessionDAO.updatePlayers(gameCode, updatedPlayers.values());
+        }
+    }
+
+    /**
+     * Adds the epilogue author's pick as the assigned player's second DefiningTrait, typed as the
+     * complement of the one the player chose for themselves. pickedTrait.id is the traitId; its
+     * label carries the "Price: "/"Defining: " prefix, so the name is read from the player's trait.
+     * No-op if the player already holds a DefiningTrait of that type.
+     */
+    static void addComplementaryDefiningTrait(Player player, OutcomeType pickedTrait) {
+        List<DefiningTrait> definingTraits = player.getDefiningTraits() == null
+                ? new ArrayList<>() : new ArrayList<>(player.getDefiningTraits());
+        String chosenType = definingTraits.isEmpty() ? null : definingTraits.getFirst().getType();
+        String complementaryType = chosenType == null ? DEFINING_TRAIT_TYPE : complementaryTraitType(chosenType);
+        if (definingTraits.stream().anyMatch(dt -> complementaryType.equals(dt.getType()))) {
+            return;
+        }
+
+        String traitName = player.getTraits() == null ? null : player.getTraits().stream()
+                .filter(t -> pickedTrait.getId() != null && pickedTrait.getId().equals(t.getTraitId()))
+                .map(Trait::getTraitLabel)
+                .findFirst().orElse(null);
+        if (traitName == null) {
+            String label = pickedTrait.getLabel() == null ? "" : pickedTrait.getLabel();
+            String prefix = capitalize(complementaryType) + ": ";
+            traitName = label.startsWith(prefix) ? label.substring(prefix.length()) : label;
+        }
+
+        definingTraits.add(new DefiningTrait(traitName, "TRAIT", complementaryType, pickedTrait.getClarifier()));
+        player.setDefiningTraits(definingTraits);
     }
 
     private void handleMakeOutcomeChoices(GameSession gameSession, List<TextSubmission> winningSubmissions) {
@@ -2263,101 +2315,12 @@ public class CollaborativeTextHelper {
 
                 assignedStoryOutcomeType.setSubTypes(allSubTypes);
                 return List.of(assignedStoryOutcomeType);
-            } else if (phaseId == GameState.DEFINING_TRAITS_VOTING) {
-                Player player = gameSession.getPlayers().stream()
-                        .filter(p -> p.getAuthorId().equals(playerId))
-                        .findFirst().orElse(null);
-                if (player == null || player.getTraits() == null) return new ArrayList<>();
-                List<Story> allStories = gameSession.getStories() == null ? List.of() : gameSession.getStories();
-
-                Map<String, Location> traitIdToLocation = new HashMap<>();
-                Map<String, Story> traitIdToStory = new HashMap<>();
-
-                for (Story story : allStories) {
-                    if (story.getLocation() != null && story.getLocation().getTraits() != null) {
-                        for (Trait locationTrait : story.getLocation().getTraits()) {
-                            String traitId = locationTrait.getTraitId();
-                            if (!traitIdToLocation.containsKey(traitId) && !traitIdToStory.containsKey(traitId)) {
-                                traitIdToLocation.put(traitId, story.getLocation());
-                            }
-                        }
-                    }
-
-                    Option selectedOption = story.getSelectedOption();
-                    if (selectedOption != null) {
-                        OutcomeFork selectedFork = selectedOption.getSelectedOutcomeFork();
-                        if (selectedFork != null && selectedFork.getRepercussions() != null) {
-                            for (Repercussion repercussion : selectedFork.getRepercussions()) {
-                                String traitId = repercussion.getRepercussionId();
-                                if (!traitIdToLocation.containsKey(traitId) && !traitIdToStory.containsKey(traitId)) {
-                                    traitIdToStory.put(traitId, story);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                return player.getTraits().stream()
-                        .filter(trait -> trait.getTraitType() != null
-                                && !trait.getTraitType().equals(TraitType.DESTINY)
-                        )
-                        .map(trait -> {
-                            OutcomeType ot = new OutcomeType(trait.getTraitId(), trait.getTraitLabel());
-                            String traitId = trait.getTraitId();
-
-                            Location location = traitIdToLocation.get(traitId);
-                            if (location != null) {
-                                ot.setClarifier(location.getId());
-                                ot.getHeaders().add(new Header("from location: " + location.getLabel(), "#8ecd90"));
-                            } else if (traitIdToStory.containsKey(traitId)) {
-                                ot.setClarifier(traitIdToStory.get(traitId).getStoryId());
-                            }
-                            Header traitHeader = new Header(trait.getTraitType().getName(), trait.getTraitType().getColor());
-                            ot.getHeaders().add(traitHeader);
-                            return ot;
-                        })
-                        .collect(Collectors.toList());
             } else if (phaseId == GameState.WRITE_EPILOGUES){
                 int offsetValue = phaseId.getOutcomeTypeOffset(gameSession.getPlayers().size());
                 PlayerSortResult playerSortResult = OutcomeTypeHelper.getPlayerAssignment(gameSession, playerId, offsetValue);
-
                 Player assignedPlayer = playerSortResult.getAssignedAuthor();
-                List<DefiningTrait> definingTraits = assignedPlayer.getDefiningTraits();
-
-                List<OutcomeType> outcomeTypes;
-                if (definingTraits != null && !definingTraits.isEmpty()) {
-                    outcomeTypes = definingTraits.stream()
-                            .map(dt -> {
-                                Optional<Trait> matchingTraitOpt = assignedPlayer.getTraits().stream().filter(t -> t.getTraitLabel().equals(dt.getTraitName())).findFirst();
-
-                                String traitTypeLabel = "";
-
-                                if (matchingTraitOpt.isPresent()) {
-                                    Trait matchingTrait = matchingTraitOpt.get();
-                                    if (matchingTrait.getTraitType() != null && matchingTrait.getTraitType().getName() != null) {
-                                        traitTypeLabel = " " + matchingTrait.getTraitType().getName();
-                                    }
-                                }
-
-                                OutcomeType ot = new OutcomeType(dt.getTraitName(), dt.getType().toLowerCase() +  traitTypeLabel + ": " + dt.getTraitName());
-                                ot.setClarifier(dt.getSourceStoryId());
-                                return ot;
-                            })
-                            .collect(Collectors.toList());
-                } else {
-                    // Fall back to visited stories if no defining traits set
-                    List<Story> assignedStories = gameSession.getStories().stream().filter(story -> story.isVisited()
-                            && story.getPlayerIds().contains(assignedPlayer.getAuthorId())).toList();
-                    outcomeTypes = assignedStories.stream()
-                            .map(CollaborativeTextHelper::convertToOutcomeType)
-                            .filter(Objects::nonNull).collect(Collectors.toList());
-                }
-                OutcomeType playerOutcome = new OutcomeType(
-                        assignedPlayer.getAuthorId(),
-                        assignedPlayer.getDisplayName()
-                );
-                playerOutcome.setSubTypes(outcomeTypes);
-                return List.of(playerOutcome);
+                List<Story> allStories = gameSession.getStories() == null ? List.of() : gameSession.getStories();
+                return List.of(buildEpilogueOutcomeType(assignedPlayer, allStories));
             } else {
                 return new ArrayList<>();
             }
@@ -2404,34 +2367,6 @@ public class CollaborativeTextHelper {
         return assignedPlayerEncounterLabels.stream()
                 .filter(label -> !usedEncounterLabelIds.contains(label.getEncounterId()))
                 .collect(Collectors.toList());
-    }
-
-    private static OutcomeType convertToOutcomeType(Story story) {
-        EncounterLabel encounterLabel = story.getEncounterLabel();
-        Option selectedOption = story.getSelectedOption();
-        if (selectedOption == null) {
-            return null;
-        }
-
-        OutcomeType encounterOutcomeType = new OutcomeType(encounterLabel.getEncounterId(), encounterLabel.getEncounterLabel());
-        OutcomeType storyOutcomeType =  new OutcomeType(story.getStoryId(), story.getPrompt());
-        OutcomeType optionOutcomeType = getOptionOutcomeType(selectedOption);
-        storyOutcomeType.setSubTypes(List.of(optionOutcomeType));
-        encounterOutcomeType.setSubTypes(List.of(storyOutcomeType));
-        return encounterOutcomeType;
-    }
-
-    private static @NonNull OutcomeType getOptionOutcomeType(Option selectedOption) {
-        OutcomeType optionOutcomeType = new OutcomeType(selectedOption.getOptionId(), selectedOption.getOptionText());
-        OutcomeType forkOutcomeType = new OutcomeType(selectedOption.getSelectedForkId(), selectedOption.getSuccessText());
-
-        OutcomeFork selectedOutcomeFork = selectedOption.getSelectedOutcomeFork();
-        if (selectedOutcomeFork != null) {
-            forkOutcomeType = new OutcomeType(selectedOutcomeFork.getTextSubmission().getSubmissionId(), selectedOutcomeFork.getTextSubmission().getCurrentText());
-        }
-
-        optionOutcomeType.setSubTypes(List.of(forkOutcomeType));
-        return optionOutcomeType;
     }
 
     private static @Nullable Story findAssignedPrequelStory(GameSession gameSession, Set<String> assignedLabelIds) {
@@ -2815,9 +2750,63 @@ public class CollaborativeTextHelper {
         }
     }
 
-    public void initializeDefiningTraits(String gameCode) {
-        // Defining traits are surfaced dynamically via getOutcomeTypes(DEFINING_TRAITS_VOTING)
-        // from each player's own trait list — no pre-created submissions needed.
+    public static final String DEFINING_TRAIT_TYPE = "DEFINING";
+    public static final String PRICE_TRAIT_TYPE = "PRICE";
+
+    /**
+     * Writes the DEFINING_TRAITS_VOTING options: for every player, two submissions per eligible
+     * trait (one DEFINING, one PRICE). Both share the trait's outcomeTypeWithLabel (id = traitId) so
+     * the player client can show them as a single option with a Defining/Price toggle; the type the
+     * player picks lives in TextSubmission.outcomeType. Ids are player-scoped because location
+     * traits share a traitId across every player at that location.
+     *
+     * @param gameSession a game already at DEFINING_TRAITS_VOTING, with its stories loaded
+     */
+    public void initializeDefiningTraits(GameSession gameSession) {
+        try {
+            List<Player> players = gameSession.getPlayers();
+            if (players == null || players.isEmpty()) return;
+            List<Story> stories = gameSession.getStories() == null ? List.of() : gameSession.getStories();
+
+            List<TextSubmission> traitSubmissions = new ArrayList<>();
+            for (Player player : players) {
+                for (OutcomeType traitOutcomeType : buildTraitOutcomeTypes(player, stories)) {
+                    for (String traitType : List.of(DEFINING_TRAIT_TYPE, PRICE_TRAIT_TYPE)) {
+                        TextSubmission submission = new TextSubmission();
+                        submission.setSubmissionId(player.getAuthorId() + "_" + traitOutcomeType.getId() + "_" + traitType);
+                        submission.setAuthorId(player.getAuthorId());
+                        submission.setOriginalText("");
+                        submission.setCurrentText(traitOutcomeType.getLabel());
+                        submission.setOutcomeType(traitType);
+                        submission.setOutcomeTypeWithLabel(traitOutcomeType);
+                        submission.setCreatedAt(Timestamp.now());
+                        submission.setLastModified(Timestamp.now());
+                        traitSubmissions.add(submission);
+                    }
+                }
+            }
+            putPhaseSubmissions(gameSession, DEFINING_TRAITS_VOTING, traitSubmissions);
+        } catch (Exception e) {
+            System.err.println("Failed to initialize DEFINING_TRAITS_VOTING phase: " + e.getMessage());
+            e.printStackTrace();
+            throw new GameStateException("Failed to initialize DEFINING_TRAITS_VOTING phase", e);
+        }
+    }
+
+    /**
+     * One winner per voting player: the submission they ranked first, provided it is one of their
+     * own trait options. Players who didn't vote get no DefiningTrait from this phase.
+     */
+    private static List<TextSubmission> getDefiningTraitVoteWinners(CollaborativeTextPhase phase) {
+        Map<String, TextSubmission> submissionsById = phase.getSubmissions().stream()
+                .collect(Collectors.toMap(TextSubmission::getSubmissionId, s -> s, (first, second) -> first));
+        List<TextSubmission> winners = new ArrayList<>();
+        phase.getPlayerVotes().forEach((votingPlayerId, ballot) -> ballot.stream()
+                .min(Comparator.comparingInt(PlayerVote::getRanking))
+                .map(vote -> submissionsById.get(vote.getSubmissionId()))
+                .filter(submission -> votingPlayerId.equals(submission.getAuthorId()))
+                .ifPresent(winners::add));
+        return winners;
     }
 
     private void handleDefiningTraitsInternal(GameSession gameSession, List<TextSubmission> winningSubmissions) {
@@ -2828,37 +2817,125 @@ public class CollaborativeTextHelper {
                     .findFirst().orElse(null);
             if (player == null) continue;
 
-            OutcomeType definingOutcomeType = sub.getOutcomeTypeWithLabel();
-            if (definingOutcomeType == null) continue;
+            OutcomeType traitOutcomeType = sub.getOutcomeTypeWithLabel();
+            if (traitOutcomeType == null) continue;
 
-            List<DefiningTrait> definingTraits = player.getDefiningTraits() != null
-                    ? new ArrayList<>(player.getDefiningTraits())
-                    : new ArrayList<>();
-
-            DefiningTrait defining = new DefiningTrait(
-                    definingOutcomeType.getLabel(),
+            String traitType = PRICE_TRAIT_TYPE.equals(sub.getOutcomeType()) ? PRICE_TRAIT_TYPE : DEFINING_TRAIT_TYPE;
+            // Replaced, not appended: this is the player's own pick and the first DefiningTrait they
+            // get. The epilogue author adds the complementary one in handleEpilogues.
+            player.setDefiningTraits(new ArrayList<>(List.of(new DefiningTrait(
+                    traitOutcomeType.getLabel(),
                     "TRAIT",
-                    "DEFINING",
-                    definingOutcomeType.getClarifier()
-            );
-            definingTraits.add(defining);
-
-            List<OutcomeType> subTypes = definingOutcomeType.getSubTypes();
-            if (subTypes != null && !subTypes.isEmpty()) {
-                OutcomeType priceOutcomeType = subTypes.getFirst();
-                DefiningTrait price = new DefiningTrait(
-                        priceOutcomeType.getLabel(),
-                        "TRAIT",
-                        "PRICE",
-                        priceOutcomeType.getClarifier()
-                );
-                definingTraits.add(price);
-            }
-
-            player.setDefiningTraits(definingTraits);
+                    traitType,
+                    traitOutcomeType.getClarifier()
+            ))));
             updatedPlayers.add(player);
         }
-        gameSessionDAO.updatePlayers(gameSession.getGameCode(), updatedPlayers);
+        if (!updatedPlayers.isEmpty()) {
+            gameSessionDAO.updatePlayers(gameSession.getGameCode(), updatedPlayers);
+        }
+    }
+
+    /**
+     * The WRITE_EPILOGUES outcome type for the player an author is writing about:
+     * id/label = that player; headers = the trait the player chose for themselves in
+     * DEFINING_TRAITS_VOTING (e.g. "Defining: Brave") plus their DESTINY trait badges;
+     * subTypes = their remaining non-DESTINY traits, labelled with the complementary type
+     * (e.g. "Price: Cursed"). The author picks one subType and writes against it.
+     */
+    static OutcomeType buildEpilogueOutcomeType(Player assignedPlayer, List<Story> allStories) {
+        DefiningTrait chosenTrait = assignedPlayer.getDefiningTraits() == null ? null
+                : assignedPlayer.getDefiningTraits().stream().findFirst().orElse(null);
+        String complementaryType = chosenTrait == null ? DEFINING_TRAIT_TYPE : complementaryTraitType(chosenTrait.getType());
+
+        OutcomeType playerOutcome = new OutcomeType(assignedPlayer.getAuthorId(), assignedPlayer.getDisplayName());
+        // The player client's drawer shows the player being written about
+        playerOutcome.setAssignedPlayerId(assignedPlayer.getAuthorId());
+
+        List<Trait> playerTraits = assignedPlayer.getTraits() == null ? List.of() : assignedPlayer.getTraits();
+        if (chosenTrait != null) {
+            String chosenColor = playerTraits.stream()
+                    .filter(t -> t.getTraitLabel() != null && t.getTraitLabel().equals(chosenTrait.getTraitName()) && t.getTraitType() != null)
+                    .map(t -> t.getTraitType().getColor())
+                    .findFirst().orElse(null);
+            playerOutcome.getHeaders().add(new Header(capitalize(chosenTrait.getType()) + ": " + chosenTrait.getTraitName(), chosenColor));
+        }
+        playerTraits.stream()
+                .filter(t -> TraitType.DESTINY.equals(t.getTraitType()))
+                .forEach(t -> playerOutcome.getHeaders().add(new Header(t.getTraitLabel(), TraitType.DESTINY.getColor())));
+
+        String chosenTraitName = chosenTrait == null ? null : chosenTrait.getTraitName();
+        List<OutcomeType> remainingTraits = buildTraitOutcomeTypes(assignedPlayer, allStories).stream()
+                .filter(traitOutcomeType -> !traitOutcomeType.getLabel().equals(chosenTraitName))
+                .peek(traitOutcomeType -> traitOutcomeType.setLabel(capitalize(complementaryType) + ": " + traitOutcomeType.getLabel()))
+                .collect(Collectors.toList());
+        playerOutcome.setSubTypes(remainingTraits);
+        return playerOutcome;
+    }
+
+    private static String complementaryTraitType(String traitType) {
+        return DEFINING_TRAIT_TYPE.equals(traitType) ? PRICE_TRAIT_TYPE : DEFINING_TRAIT_TYPE;
+    }
+
+    private static String capitalize(String traitType) {
+        return traitType.charAt(0) + traitType.substring(1).toLowerCase();
+    }
+
+    /**
+     * A player's traits as OutcomeTypes (id = traitId, label = traitLabel), excluding DESTINY traits.
+     * The clarifier points at where the trait came from: the location that grants it, or else the
+     * story whose selected fork attached it as a repercussion.
+     */
+    static List<OutcomeType> buildTraitOutcomeTypes(Player player, List<Story> allStories) {
+        if (player == null || player.getTraits() == null) return new ArrayList<>();
+
+        Map<String, Location> traitIdToLocation = new HashMap<>();
+        Map<String, Story> traitIdToStory = new HashMap<>();
+
+        for (Story story : allStories) {
+            if (story.getLocation() != null && story.getLocation().getTraits() != null) {
+                for (Trait locationTrait : story.getLocation().getTraits()) {
+                    String traitId = locationTrait.getTraitId();
+                    if (!traitIdToLocation.containsKey(traitId) && !traitIdToStory.containsKey(traitId)) {
+                        traitIdToLocation.put(traitId, story.getLocation());
+                    }
+                }
+            }
+
+            Option selectedOption = story.getSelectedOption();
+            if (selectedOption != null) {
+                OutcomeFork selectedFork = selectedOption.getSelectedOutcomeFork();
+                if (selectedFork != null && selectedFork.getRepercussions() != null) {
+                    for (Repercussion repercussion : selectedFork.getRepercussions()) {
+                        String traitId = repercussion.getRepercussionId();
+                        if (!traitIdToLocation.containsKey(traitId) && !traitIdToStory.containsKey(traitId)) {
+                            traitIdToStory.put(traitId, story);
+                        }
+                    }
+                }
+            }
+        }
+
+        return player.getTraits().stream()
+                .filter(trait -> trait.getTraitType() != null
+                        && !trait.getTraitType().equals(TraitType.DESTINY)
+                )
+                .map(trait -> {
+                    OutcomeType ot = new OutcomeType(trait.getTraitId(), trait.getTraitLabel());
+                    String traitId = trait.getTraitId();
+
+                    Location location = traitIdToLocation.get(traitId);
+                    if (location != null) {
+                        ot.setClarifier(location.getId());
+                        ot.getHeaders().add(new Header("from location: " + location.getLabel(), "#8ecd90"));
+                    } else if (traitIdToStory.containsKey(traitId)) {
+                        ot.setClarifier(traitIdToStory.get(traitId).getStoryId());
+                    }
+                    Header traitHeader = new Header(trait.getTraitType().getName(), trait.getTraitType().getColor());
+                    ot.getHeaders().add(traitHeader);
+                    return ot;
+                })
+                .collect(Collectors.toList());
     }
 
     public List<TextSubmission> getMakeChoiceVotingOutcomeForks(GameSession gameSession) {

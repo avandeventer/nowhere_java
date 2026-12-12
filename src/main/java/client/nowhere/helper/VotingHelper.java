@@ -69,6 +69,17 @@ public class VotingHelper {
                 }
                 return submissions;
             }
+            case DEFINING_TRAITS_VOTING: {
+                // Each player only chooses among their own traits (a DEFINING and a PRICE submission
+                // per trait, sharing one outcomeTypeWithLabel)
+                List<TextSubmission> ownTraitOptions = collaborativeTextDAO.getSubmissions(phasePath).stream()
+                        .filter(s -> playerId.equals(s.getAuthorId()))
+                        .toList();
+                if (ownTraitOptions.isEmpty()) {
+                    markPlayersDone(gameSession, List.of(playerId));
+                }
+                return ownTraitOptions;
+            }
             case MAKE_PARTNER_CHOICE_VOTING: {
                 Story currentStory = gameReadHelper.getCurrentEncounterStory(gameSession);
                 if (currentStory == null || !playerId.equals(currentStory.getPlayerId())) {
@@ -277,7 +288,7 @@ public class VotingHelper {
         votesByPlayer.forEach((votingPlayerId, ballot) ->
                 collaborativeTextDAO.putVotes(phasePath, voteScope, votingPlayerId, ballot));
 
-        if (phaseIdState == GameState.LOCATION_VOTING) {
+        if (phaseIdState == GameState.LOCATION_VOTING || phaseIdState == GameState.DEFINING_TRAITS_VOTING) {
             String votingPlayerId = playerVotes.getFirst().getPlayerId();
             if (votingPlayerId != null && !votingPlayerId.isEmpty()) {
                 markPlayersDone(gameSession, List.of(votingPlayerId));

@@ -49,7 +49,9 @@ public class CollaborativeTextPhaseInfoHelper {
             gameState
         );
 
-        Story storyToIterateOn = gameReadHelper.getCurrentEncounterStory(gameSession);
+        Story storyToIterateOn = gameState == DEFINING_TRAITS_VOTING || gameState == DEFINING_TRAITS_WINNER
+                ? buildDefiningTraitsStory(gameSession, gameSessionDisplay)
+                : gameReadHelper.getCurrentEncounterStory(gameSession);
 
         List<TextSubmission> locationVotingSubmissions = null;
         if (gameState == GameState.LOCATION_VOTING || gameState == GameState.LOCATION_WINNING) {
@@ -101,6 +103,28 @@ public class CollaborativeTextPhaseInfoHelper {
     }
 
     /**
+     * The central, never-persisted story every player sees during DEFINING_TRAITS_VOTING. Its
+     * prompt comes from the adventure's ending description; each player's trait options arrive
+     * separately through GET /voting. The empty Location (with an id) makes every player an
+     * active player of the story, and keeps clients that read story.location from breaking.
+     */
+    static Story buildDefiningTraitsStory(GameSession gameSession, GameSessionDisplay gameSessionDisplay) {
+        String endingDescription = gameSessionDisplay == null ? null : gameSessionDisplay.getEndingDescription();
+        String prompt = endingDescription == null || endingDescription.isBlank()
+                ? "Our journey nears its end. Look back on who you have become."
+                : endingDescription.trim() + " As our journey nears its end, look back on who you have become.";
+
+        Story story = new Story();
+        story.setStoryId(DEFINING_TRAITS_VOTING.name());
+        story.setGameCode(gameSession.getGameCode());
+        story.setPrompt(prompt);
+        story.setLocation(new Location(DEFINING_TRAITS_VOTING.name(), ""));
+        story.setPlayerIds(gameSession.getPlayers() == null ? new java.util.ArrayList<>()
+                : gameSession.getPlayers().stream().map(Player::getAuthorId).collect(Collectors.toList()));
+        return story;
+    }
+
+    /**
      * Determines the phase type by checking which game state in PhaseBaseInfo matches the current game state
      */
     private PhaseType determinePhaseType(GameState gameState, PhaseBaseInfo baseInfo) {
@@ -134,6 +158,8 @@ public class CollaborativeTextPhaseInfoHelper {
                     yield "There are other players here! Decide if you trust them enough to partner with them.";
                 } else if (gameState == ACCEPT_PARTNER_CHOICE_VOTING) {
                     yield "Someone is being asked if they want to partner up. Look to your device and decide whether you accept.";
+                } else if (gameState == DEFINING_TRAITS_VOTING) {
+                    yield "Look to your device. Choose one of your traits and decide whether it defined your journey, or was the price you paid along the way.";
                 } else {
                     yield "Set fate in motion. Rank the descriptions on your device starting with your favorite first.";
                 }

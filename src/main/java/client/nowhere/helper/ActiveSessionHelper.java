@@ -62,6 +62,14 @@ public class ActiveSessionHelper {
         }
     }
 
+    /** Marks authorId ready to write; once every player is ready, starts the write timer (startTimer). */
+    public void markPlayerReadyToWrite(String gameCode, GameState gamePhase, String authorId) {
+        boolean areAllPlayerReadyToWrite = this.activeSessionDAO.markPlayerReadyToWrite(gameCode, gamePhase, authorId);
+        if (areAllPlayerReadyToWrite) {
+            this.activeSessionDAO.setStartTimer(gameCode);
+        }
+    }
+
     public ActivePlayerSession nextPlayerTurn(String gameCode, String currentTurnPlayerId) {
         GameSession gameSession = gameSessionDAO.getGame(gameCode);
         ActivePlayerSession activePlayerSession = gameSession.getActivePlayerSession();

@@ -14,6 +14,9 @@ public class ActivePlayerSession {
     Story ritualStory;
     boolean setNextPlayerTurn;
     Map<String, Boolean> isPlayerDoneWithTurn;
+    // Written only by PUT /activePlayerSession/readyToWrite (ActiveSessionDAO.markPlayerReadyToWrite),
+    // one field per player; once every player is true the backend sets startTimer.
+    Map<String, Boolean> isPlayerReadyToWrite;
     RepercussionOutput repercussions;
     boolean startTimer;
     boolean writeTimerDone;
@@ -22,6 +25,7 @@ public class ActivePlayerSession {
 
     public ActivePlayerSession() {
         this.isPlayerDoneWithTurn = new HashMap<>();
+        this.isPlayerReadyToWrite = new HashMap<>();
         this.repercussions = new RepercussionOutput();
         this.startTimer = false;
         this.writeTimerDone = false;
@@ -160,6 +164,30 @@ public class ActivePlayerSession {
         for(Player player : players) {
             this.isPlayerDoneWithTurn.put(player.getAuthorId(), false);
         }
+    }
+
+    public void resetPlayerReadyToWrite(List<Player> players) {
+        this.isPlayerReadyToWrite = new HashMap<>();
+        for (Player player : players) {
+            this.isPlayerReadyToWrite.put(player.getAuthorId(), false);
+        }
+    }
+
+    /** True only if every player in players has pressed Ready; an empty or missing map is never "all ready". */
+    public boolean areAllPlayersReadyToWrite(List<Player> players) {
+        if (players == null || players.isEmpty() || isPlayerReadyToWrite == null) {
+            return false;
+        }
+        return players.stream()
+                .allMatch(player -> Boolean.TRUE.equals(isPlayerReadyToWrite.get(player.getAuthorId())));
+    }
+
+    public Map<String, Boolean> getIsPlayerReadyToWrite() {
+        return isPlayerReadyToWrite;
+    }
+
+    public void setIsPlayerReadyToWrite(Map<String, Boolean> isPlayerReadyToWrite) {
+        this.isPlayerReadyToWrite = isPlayerReadyToWrite;
     }
 
     public Map<String, Boolean> getIsPlayerDoneWithTurn() {

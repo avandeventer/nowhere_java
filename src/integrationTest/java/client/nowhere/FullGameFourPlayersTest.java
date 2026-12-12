@@ -1,6 +1,8 @@
 package client.nowhere;
 
+import client.nowhere.model.DefiningTrait;
 import client.nowhere.model.GameSession;
+import client.nowhere.model.Player;
 import client.nowhere.model.GameState;
 import client.nowhere.support.FullGameScenario;
 import client.nowhere.support.GameFlowClient;
@@ -31,6 +33,14 @@ class FullGameFourPlayersTest {
         GameSession finalState = scenario.play(4);
 
         assertThat(finalState.getGameState()).isEqualTo(GameState.ENDING);
+        // DEFINING_TRAITS_VOTING gives each player their own pick (FullGameScenario votes the first
+        // option, a DEFINING one); the winning epilogue about them adds the complementary PRICE trait
+        for (Player player : finalState.getPlayers()) {
+            assertThat(player.getDefiningTraits())
+                    .as("definingTraits of %s", player.getUserName())
+                    .extracting(DefiningTrait::getType)
+                    .containsExactlyInAnyOrder("DEFINING", "PRICE");
+        }
 
         client.deleteGame(finalState.getGameCode());
     }

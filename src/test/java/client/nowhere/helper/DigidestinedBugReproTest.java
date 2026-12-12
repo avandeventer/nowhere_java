@@ -19,8 +19,8 @@ import static org.mockito.Mockito.when;
 /**
  * Reproduces the DIGIDESTINED clarifier report using the exact ids from the reported game session
  * (story 9c65be87, option 0b973710, fork 6ea0c29f, repercussion/trait 7b31b0fc). Confirms that
- * getOutcomeTypes(DEFINING_TRAITS_VOTING) resolves a repercussion-sourced trait's clarifier to its
- * originating story id.
+ * the DEFINING_TRAITS_VOTING trait options (initializeDefiningTraits) resolve a repercussion-sourced
+ * trait's clarifier to its originating story id.
  */
 public class DigidestinedBugReproTest {
 
@@ -94,11 +94,13 @@ public class DigidestinedBugReproTest {
         gameSession.setPlayers(List.of(player));
         gameSession.setStories(List.of(story));
 
-        GameReads.stub(gameSessionDAO, storyDAO, adventureMapDAO, code -> gameSession);
+        collaborativeTextHelper.initializeDefiningTraits(gameSession);
 
-        List<OutcomeType> outcomeTypes = collaborativeTextHelper.getOutcomeTypes("TEST1", playerId);
-
-        OutcomeType digidestined = outcomeTypes.stream().filter(o -> o.getId().equals(traitId)).findFirst().orElseThrow();
-        assertEquals(storyId, digidestined.getClarifier());
+        List<TextSubmission> traitOptions = collaborativeTextDAO.phase(gameSession, GameState.DEFINING_TRAITS_VOTING).getSubmissions();
+        assertEquals(2, traitOptions.size(), "one DEFINING and one PRICE option");
+        for (TextSubmission traitOption : traitOptions) {
+            assertEquals(traitId, traitOption.getOutcomeTypeWithLabel().getId());
+            assertEquals(storyId, traitOption.getOutcomeTypeWithLabel().getClarifier());
+        }
     }
 }
