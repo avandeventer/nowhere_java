@@ -115,6 +115,38 @@ public class ActiveSessionDAO {
     }
 
     /**
+     * Marks authorId ready to write in gamePhase and returns true if every player is now ready (the
+     * caller then sets startTimer). Returns false without writing if the game has moved past gamePhase.
+     *
+     * Same shape as markDoneAndCheck, for the same reason: players press Ready at about the same
+     * time, so each request blindly writes only its own map field and then reads the flags back,
+     * rather than rewriting the whole activePlayerSession (updateActivePlayerSession), which would
+     * let simultaneous presses overwrite each other.
+     */
+    public boolean markPlayerReadyToWrite(String gameCode, GameState gamePhase, String authorId) {
+        DocumentReference gameSessionRef = db.collection("gameSessions").document(gameCode);
+        GameSession before = readFields(gameSessionRef, "gameState");
+        if (!gamePhase.equals(before.getGameState())) {
+            System.out.println("Player " + authorId + " ready skipped - game phase mismatch. Expected: " + gamePhase + ", Current: " + before.getGameState());
+            return false;
+        }
+
+        await(gameSessionRef.update(FieldPath.of("activePlayerSession", "isPlayerReadyToWrite", authorId), true));
+        System.out.println("Player " + authorId + " ready to write in " + gamePhase);
+
+        GameSession after = readFields(gameSessionRef, "gameState", "players", "activePlayerSession");
+        return gamePhase.equals(after.getGameState())
+                && after.getActivePlayerSession() != null
+                && after.getActivePlayerSession().areAllPlayersReadyToWrite(after.getPlayers());
+    }
+
+    /** Blindly sets activePlayerSession.startTimer; two final Ready presses may both call it harmlessly. */
+    public void setStartTimer(String gameCode) {
+        DocumentReference gameSessionRef = db.collection("gameSessions").document(gameCode);
+        await(gameSessionRef.update(FieldPath.of("activePlayerSession", "startTimer"), true));
+    }
+
+    /**
      * Records that authorId submitted their own text in the phase submissionKey names
      * (ActiveGameStateSession.submissionKey). A blind arrayUnion of one field, so players don't
      * contend with each other and a repeat submission changes nothing.

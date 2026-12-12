@@ -36,6 +36,26 @@ public class ActiveSessionController {
         return this.activeSessionHelper.nextPlayerTurn(gameCode, currentTurnPlayerId);
     }
 
+    @PutMapping("/activePlayerSession/readyToWrite")
+    @ResponseBody
+    public void readyToWrite(@RequestParam String gameCode,
+                             @RequestParam String gamePhase,
+                             @RequestParam String authorId) {
+        this.activeSessionHelper.markPlayerReadyToWrite(gameCode, parseGamePhase(gamePhase), authorId);
+    }
+
+    private static GameState parseGamePhase(String gamePhase) {
+        if (gamePhase == null || gamePhase.trim().isEmpty()) {
+            throw new GameStateException("Game phase parameter cannot be null or empty");
+        }
+        try {
+            return GameState.valueOf(gamePhase.toUpperCase().trim());
+        } catch (IllegalArgumentException e) {
+            throw new GameStateException("Invalid game phase: " + gamePhase + ". Valid phases: " +
+                java.util.Arrays.toString(GameState.values()));
+        }
+    }
+
     @PutMapping("/activeGameStateSession")
     @ResponseBody
     public void updateGameStateSession(@RequestParam String gameCode,

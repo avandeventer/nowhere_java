@@ -141,6 +141,7 @@ public class GameSessionHelper {
 
             ActivePlayerSession activePlayerSession = new ActivePlayerSession();
             activePlayerSession.resetPlayerDoneWithTurn(players);
+            activePlayerSession.resetPlayerReadyToWrite(players);
             activePlayerSession.resetActivePlayerSession();
             gameSession.setActivePlayerSession(activePlayerSession);
 
