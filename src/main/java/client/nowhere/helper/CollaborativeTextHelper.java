@@ -809,13 +809,36 @@ public class CollaborativeTextHelper {
 
             OutcomeFork outcomeFork = story.getSelectedOption().getSelectedOutcomeFork();
             if (outcomeFork != null) {
-                story.getSelectedOption().getSelectedOutcomeFork().setRepercussions(repercussions);
-                if (!repercussions.isEmpty() || getTeamedUpPlayer(gameSession, story).isPresent()) {
-                    handleRepercussions(gameSession, story, repercussions);
+                outcomeFork.setRepercussions(repercussions);
+                List<String> outcomeDisplay =
+                        (!repercussions.isEmpty() || getTeamedUpPlayer(gameSession, story).isPresent())
+                                ? handleRepercussions(gameSession, story, repercussions)
+                                : new ArrayList<>();
+
+                if (repercussions.isEmpty() && gameSession.getRoundNumber() < 2) {
+                    outcomeDisplay.add("\"" + getEncounterLabel(story, "This encounter") + "\" may return again next round.");
                 }
+
                 storyDAO.updateStory(story);
+                persistOutcomeDisplay(gameSession, outcomeDisplay);
             }
         }
+    }
+
+    private void persistOutcomeDisplay(GameSession gameSession, List<String> outcomeDisplay) {
+        if (outcomeDisplay.isEmpty()) {
+            return;
+        }
+        ActivePlayerSession activePlayerSession = gameSession.getActivePlayerSession();
+        activePlayerSession.setGameCode(gameSession.getGameCode());
+        activePlayerSession.setOutcomeDisplay(outcomeDisplay);
+        activeSessionDAO.updateActivePlayerSession(gameSession.getGameCode(), activePlayerSession);
+    }
+
+    private static String getEncounterLabel(Story story, String fallback) {
+        return (story.getEncounterLabel() != null && story.getEncounterLabel().getEncounterLabel() != null)
+                ? story.getEncounterLabel().getEncounterLabel()
+                : fallback;
     }
 
     private Optional<Player> getTeamedUpPlayer(GameSession gameSession, Story story) {
@@ -824,7 +847,8 @@ public class CollaborativeTextHelper {
                 .findFirst();
     }
 
-    private void handleRepercussions(GameSession gameSession, Story story, List<Repercussion> repercussions) {
+    /** Applies repercussions to players and returns the outcome-display messages they produce. */
+    private List<String> handleRepercussions(GameSession gameSession, Story story, List<Repercussion> repercussions) {
         List<String> outcomeDisplay = new ArrayList<>();
         Set<String> updatedPlayerIds = new HashSet<>(
                 handlePartnerRelationship(gameSession, story, outcomeDisplay)
@@ -873,26 +897,12 @@ public class CollaborativeTextHelper {
             );
         }
 
-        if (repercussions.isEmpty() && gameSession.getRoundNumber() < 2) {
-            String encounterLabel = (story.getEncounterLabel() != null
-                    && story.getEncounterLabel().getEncounterLabel() != null)
-                    ? story.getEncounterLabel().getEncounterLabel()
-                    : "This encounter";
-            outcomeDisplay.add(encounterLabel + "\" may return again next round.");
-        }
-
         // Persist affected players, in one write
         gameSessionDAO.updatePlayers(gameSession.getGameCode(), allPlayers.stream()
                 .filter(player -> updatedPlayerIds.contains(player.getAuthorId()))
                 .toList());
 
-        // Persist outcomeDisplay on the active player session
-        if (!outcomeDisplay.isEmpty()) {
-            ActivePlayerSession activePlayerSession = gameSession.getActivePlayerSession();
-            activePlayerSession.setGameCode(gameSession.getGameCode());
-            activePlayerSession.setOutcomeDisplay(outcomeDisplay);
-            activeSessionDAO.updateActivePlayerSession(gameSession.getGameCode(), activePlayerSession);
-        }
+        return outcomeDisplay;
     }
 
     private @NonNull Set<String> handlePartnerRelationship(GameSession gameSession, Story story, List<String> outcomeDisplay) {
@@ -937,10 +947,7 @@ public class CollaborativeTextHelper {
     private Set<String> handleSpread(List<Trait> newTraits, Story story, List<String> outcomeDisplay, List<Player> allPlayers, List<String> storyPlayerIds, int roundNumber) {
         Set<String> updatedPlayerIds = new HashSet<>();
         if (newTraits.isEmpty()) {
-            String encounterLabel = (story.getEncounterLabel() != null
-                    && story.getEncounterLabel().getEncounterLabel() != null)
-                    ? story.getEncounterLabel().getEncounterLabel()
-                    : "this encounter";
+            String encounterLabel = getEncounterLabel(story, "this encounter");
 
             if (roundNumber > 1) {
                 outcomeDisplay.add("All of us feel the impact of this");

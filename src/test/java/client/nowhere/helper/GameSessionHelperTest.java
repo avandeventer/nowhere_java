@@ -714,9 +714,9 @@ public class GameSessionHelperTest {
             }
         }
 
-        // updateActivePlayerSession is only called when a phase handler produces repercussion/
-        // outcome-display content (i.e. anything asserted via expectedUpdatedPlayerIds or
-        // expectedOutcomeDisplay).
+        // updateActivePlayerSession is only called when the outcome produces outcome-display
+        // content: repercussions, a team-up, or the round 0-1 no-repercussion "may return" message
+        // (i.e. anything asserted via expectedUpdatedPlayerIds or expectedOutcomeDisplay).
         boolean expectContentUpdate = !expectedUpdatedPlayerIds.isEmpty() || !expectedOutcomeDisplay.isEmpty();
         ArgumentCaptor<ActivePlayerSession> activeSessionCaptor = ArgumentCaptor.forClass(ActivePlayerSession.class);
         verify(activeSessionDAO, times(expectContentUpdate ? 1 : 0))
@@ -813,7 +813,8 @@ public class GameSessionHelperTest {
                         0,
                         "MAKE_CHOICE_VOTING_START.json",
                         List.of(),
-                        List.of()
+                        // No repercussions in round 0: the "may return" message still reaches outcomeDisplay
+                        List.of("\"Mike, the Velociraptor\" may return again next round.")
                 ),
                 Arguments.of(
                         "Multiple forks - stays in MAKE_OUTCOME_CHOICE_VOTING",
