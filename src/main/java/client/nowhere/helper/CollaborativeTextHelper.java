@@ -810,11 +810,10 @@ public class CollaborativeTextHelper {
             OutcomeFork outcomeFork = story.getSelectedOption().getSelectedOutcomeFork();
             if (outcomeFork != null) {
                 outcomeFork.setRepercussions(repercussions);
-                List<String> outcomeDisplay = new ArrayList<>();
-
-                if (!repercussions.isEmpty() || getTeamedUpPlayer(gameSession, story).isPresent()) {
-                    handleRepercussions(gameSession, story, repercussions, outcomeDisplay);
-                }
+                List<String> outcomeDisplay =
+                        (!repercussions.isEmpty() || getTeamedUpPlayer(gameSession, story).isPresent())
+                                ? handleRepercussions(gameSession, story, repercussions)
+                                : new ArrayList<>();
 
                 if (repercussions.isEmpty() && gameSession.getRoundNumber() < 2) {
                     outcomeDisplay.add("\"" + getEncounterLabel(story, "This encounter") + "\" may return again next round.");
@@ -848,7 +847,9 @@ public class CollaborativeTextHelper {
                 .findFirst();
     }
 
-    private void handleRepercussions(GameSession gameSession, Story story, List<Repercussion> repercussions, List<String> outcomeDisplay) {
+    /** Applies repercussions to players and returns the outcome-display messages they produce. */
+    private List<String> handleRepercussions(GameSession gameSession, Story story, List<Repercussion> repercussions) {
+        List<String> outcomeDisplay = new ArrayList<>();
         Set<String> updatedPlayerIds = new HashSet<>(
                 handlePartnerRelationship(gameSession, story, outcomeDisplay)
         );
@@ -900,6 +901,8 @@ public class CollaborativeTextHelper {
         gameSessionDAO.updatePlayers(gameSession.getGameCode(), allPlayers.stream()
                 .filter(player -> updatedPlayerIds.contains(player.getAuthorId()))
                 .toList());
+
+        return outcomeDisplay;
     }
 
     private @NonNull Set<String> handlePartnerRelationship(GameSession gameSession, Story story, List<String> outcomeDisplay) {
